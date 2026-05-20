@@ -1,5 +1,8 @@
 use crate::cell::Cell;
-use crate::rules::{NeighborView, Neighborhood, PhysicsConfig, RuleOutput, apply_all, resolve_phase};
+use crate::rules::{
+    NeighborView, Neighborhood, PhysicsConfig, RuleOutput, apply_all, compute_pressure,
+    resolve_phase,
+};
 
 pub struct Grid {
     width: usize,
@@ -76,6 +79,15 @@ impl Grid {
     }
 
     pub fn tick(&mut self) {
+        // 1. Derive pressure from current amount + temperature *before* any
+        //    rule reads neighbors. This makes pressure a pure function of
+        //    state; the rules see a consistent snapshot.
+        for idx in 0..self.cells.len() {
+            let new_p = compute_pressure(&self.cells[idx], &self.config);
+            self.cells[idx].pressure = new_p;
+        }
+
+        // 2. Read-only pass: each rule sees the same pre-tick state.
         for y in 0..self.height {
             for x in 0..self.width {
                 let idx = self.index(x, y);
@@ -85,20 +97,21 @@ impl Grid {
             }
         }
 
+        // 3. Write pass: apply deltas, run phase resolution, clamp.
         for idx in 0..self.cells.len() {
             let out = self.writes[idx];
             let cell = &mut self.cells[idx];
             cell.temperature += out.delta_temperature;
-            cell.pressure += out.delta_pressure;
+            cell.amount += out.delta_amount;
             cell.velocity = cell.velocity.add(out.delta_velocity);
 
             if let Some(new_mat) = resolve_phase(cell, &self.config) {
                 cell.material = new_mat;
-                cell.density = new_mat.props().density;
             }
 
             cell.temperature = cell.temperature.clamp(0.0, 5000.0);
-            cell.pressure = cell.pressure.clamp(0.0, self.config.max_pressure);
+            cell.amount = cell.amount.max(0.001);
+            cell.density = cell.material.props().density * cell.amount;
             let speed = cell.velocity.length();
             const MAX_SPEED: f32 = 50.0;
             if speed > MAX_SPEED {

@@ -52,6 +52,12 @@ pub struct MaterialProps {
     /// This is how persistent "mana-fed" sources like Fire stay hot without
     /// needing fuel or unconditional decay.
     pub heat_generation: f32,
+    /// Fractional volume change per Kelvin above `equilibrium_temp`. Large
+    /// for gases (air, steam, fire), small for liquids, zero for solids.
+    /// Pressure is derived from how badly the cell's current `amount` is
+    /// compressed relative to the thermally-expanded natural amount, so this
+    /// is the *only* knob that says "this material expands when hot."
+    pub expansion_coefficient: f32,
 }
 
 impl Material {
@@ -66,6 +72,7 @@ impl Material {
                 equilibrium_temp: 293.15,
                 equilibrium_pressure: 101_325.0,
                 heat_generation: 0.0,
+                expansion_coefficient: 0.0034,
             },
             Material::Water => MaterialProps {
                 density: 1000.0,
@@ -76,6 +83,7 @@ impl Material {
                 equilibrium_temp: 293.15,
                 equilibrium_pressure: 101_325.0,
                 heat_generation: 0.0,
+                expansion_coefficient: 0.0002,
             },
             Material::Steam => MaterialProps {
                 density: 0.6,
@@ -86,6 +94,7 @@ impl Material {
                 equilibrium_temp: 373.15,
                 equilibrium_pressure: 101_325.0,
                 heat_generation: 0.0,
+                expansion_coefficient: 0.012,
             },
             Material::Fire => MaterialProps {
                 density: 0.3,
@@ -96,6 +105,7 @@ impl Material {
                 equilibrium_temp: 1200.0,
                 equilibrium_pressure: 101_325.0,
                 heat_generation: 20.0,
+                expansion_coefficient: 0.012,
             },
             Material::Earth => MaterialProps {
                 density: 2500.0,
@@ -106,6 +116,7 @@ impl Material {
                 equilibrium_temp: 293.15,
                 equilibrium_pressure: 101_325.0,
                 heat_generation: 0.0,
+                expansion_coefficient: 0.0,
             },
             Material::Ice => MaterialProps {
                 density: 917.0,
@@ -116,6 +127,7 @@ impl Material {
                 equilibrium_temp: 263.15,
                 equilibrium_pressure: 101_325.0,
                 heat_generation: 0.0,
+                expansion_coefficient: 0.0,
             },
         }
     }
@@ -136,6 +148,14 @@ pub struct Cell {
     /// (melting / boiling), negative = toward the colder phase (freezing /
     /// condensing). Zero outside of phase boundaries.
     pub phase_energy: f32,
+    /// How much of the material is packed into this cell, in units of "1.0 =
+    /// the cell's baseline capacity for this material at its equilibrium
+    /// temperature." Pressure is derived from how this compares to the
+    /// thermally-expanded natural amount — over-stuffed cells push outward,
+    /// under-stuffed cells pull in. Cross-material mass conservation through
+    /// phase changes is a 1b concern; for 1a `amount` flows between cells of
+    /// the same family and stays near 1.0.
+    pub amount: f32,
 }
 
 impl Cell {
@@ -148,6 +168,7 @@ impl Cell {
             velocity: Vec2::ZERO,
             density: p.density,
             phase_energy: 0.0,
+            amount: 1.0,
         }
     }
 

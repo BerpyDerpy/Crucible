@@ -282,15 +282,15 @@ impl eframe::App for SandboxApp {
             let cfg = self.grid.config_mut();
             ui.label("Gravity");
             ui.add(egui::Slider::new(&mut cfg.gravity.y, -20.0..=30.0));
-            ui.label("Pressure → velocity");
+            ui.label("Mass flux rate");
             ui.add(
-                egui::Slider::new(&mut cfg.pressure_to_velocity, 0.0..=1.0e-4)
+                egui::Slider::new(&mut cfg.mass_flux_rate, 0.0..=1.0e-4)
                     .logarithmic(true),
             );
+            ui.label("Compression stiffness");
+            ui.add(egui::Slider::new(&mut cfg.compression_stiffness, 0.0..=5.0));
             ui.label("Advection damping");
             ui.add(egui::Slider::new(&mut cfg.advection_damping, 0.5..=1.0));
-            ui.label("Steam pressure spike");
-            ui.add(egui::Slider::new(&mut cfg.steam_pressure_spike, 0.0..=200_000.0));
             ui.label("Entity drag");
             ui.add(egui::Slider::new(&mut cfg.entity_drag, 0.0..=1.0));
             ui.label("Entity pressure force");
