@@ -38,10 +38,35 @@ pub enum Material {
     Ice,
 }
 
+impl Material {
+    pub const fn is_liquid(self) -> bool {
+        matches!(self, Material::Water)
+    }
+
+    pub const fn is_gas(self) -> bool {
+        matches!(self, Material::Air | Material::Steam | Material::Fire)
+    }
+
+    /// Whether the movement pass may relocate this material. Solids stay
+    /// put, and so does Fire: it is a mana-fed source that burns where it
+    /// was cast rather than drifting off with the hot air it produces.
+    pub const fn is_mobile(self) -> bool {
+        matches!(self, Material::Water | Material::Air | Material::Steam)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct MaterialProps {
     pub density: f32,
+    /// Thermal conductance for heat flow between neighbours. Pairs combine
+    /// by harmonic mean (heat crossing two materials in series), so a poor
+    /// conductor on either side limits the flow.
     pub conductivity: f32,
+    /// Volumetric heat capacity, relative to water = 1. A cell's
+    /// temperature changes by (heat in) / heat_capacity, so thin gases heat
+    /// and cool quickly but carry little energy: a draft of warm air can't
+    /// melt an ice wall the way warm water would.
+    pub heat_capacity: f32,
     pub viscosity: f32,
     pub is_solid: bool,
     pub is_fluid: bool,
@@ -54,9 +79,9 @@ pub struct MaterialProps {
     pub heat_generation: f32,
     /// Fractional volume change per Kelvin above `equilibrium_temp`. Large
     /// for gases (air, steam, fire), small for liquids, zero for solids.
-    /// Pressure is derived from how badly the cell's current `amount` is
-    /// compressed relative to the thermally-expanded natural amount, so this
-    /// is the *only* knob that says "this material expands when hot."
+    /// A hot cell can hold less material at equilibrium pressure, so the
+    /// same `amount` reads as over-compressed and pushes outward. This is
+    /// the *only* knob that says "this material expands when hot."
     pub expansion_coefficient: f32,
 }
 
@@ -65,7 +90,8 @@ impl Material {
         match self {
             Material::Air => MaterialProps {
                 density: 1.2,
-                conductivity: 0.3,
+                conductivity: 0.015,
+                heat_capacity: 0.05,
                 viscosity: 0.02,
                 is_solid: false,
                 is_fluid: true,
@@ -77,6 +103,7 @@ impl Material {
             Material::Water => MaterialProps {
                 density: 1000.0,
                 conductivity: 0.6,
+                heat_capacity: 1.0,
                 viscosity: 0.1,
                 is_solid: false,
                 is_fluid: true,
@@ -87,7 +114,8 @@ impl Material {
             },
             Material::Steam => MaterialProps {
                 density: 0.6,
-                conductivity: 0.04,
+                conductivity: 0.002,
+                heat_capacity: 0.05,
                 viscosity: 0.015,
                 is_solid: false,
                 is_fluid: true,
@@ -98,7 +126,8 @@ impl Material {
             },
             Material::Fire => MaterialProps {
                 density: 0.3,
-                conductivity: 0.08,
+                conductivity: 0.6,
+                heat_capacity: 1.0,
                 viscosity: 0.01,
                 is_solid: false,
                 is_fluid: true,
@@ -109,7 +138,8 @@ impl Material {
             },
             Material::Earth => MaterialProps {
                 density: 2500.0,
-                conductivity: 0.025,
+                conductivity: 0.0125,
+                heat_capacity: 0.5,
                 viscosity: 1.0,
                 is_solid: true,
                 is_fluid: false,
@@ -120,7 +150,8 @@ impl Material {
             },
             Material::Ice => MaterialProps {
                 density: 917.0,
-                conductivity: 2.2,
+                conductivity: 1.1,
+                heat_capacity: 0.5,
                 viscosity: 1.0,
                 is_solid: true,
                 is_fluid: false,
@@ -152,10 +183,16 @@ pub struct Cell {
     /// the cell's baseline capacity for this material at its equilibrium
     /// temperature." Pressure is derived from how this compares to the
     /// thermally-expanded natural amount — over-stuffed cells push outward,
-    /// under-stuffed cells pull in. Cross-material mass conservation through
-    /// phase changes is a 1b concern; for 1a `amount` flows between cells of
-    /// the same family and stays near 1.0.
+    /// under-stuffed cells pull in. `amount` flows between gas cells and
+    /// between liquid cells (never across the liquid/gas boundary). Boiling
+    /// multiplies it by `PhysicsConfig::steam_expansion` and condensing
+    /// divides it back, which is where steam's pressure spike comes from.
     pub amount: f32,
+    /// Per-cell random byte, assigned when the cell is placed in a grid.
+    /// It travels with the material through every swap, so render grain
+    /// and flicker move with the water/steam rather than sitting still
+    /// underneath it. Has no effect on physics.
+    pub seed: u8,
 }
 
 impl Cell {
@@ -169,6 +206,7 @@ impl Cell {
             density: p.density,
             phase_energy: 0.0,
             amount: 1.0,
+            seed: 0,
         }
     }
 

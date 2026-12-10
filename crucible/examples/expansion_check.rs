@@ -21,6 +21,9 @@ const CENTER: (usize, usize) = (10, 10);
 
 fn build_grid() -> Grid {
     let mut g = Grid::new(W, H);
+    // Isolate the pressure solver: no buoyancy or settling moving the hot
+    // pocket around while we watch it relax.
+    g.config.movement = false;
     // ambient air everywhere
     for y in 0..H {
         for x in 0..W {
