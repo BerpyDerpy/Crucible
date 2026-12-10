@@ -57,15 +57,17 @@ fn main() {
     });
 }
 
-/// Picks the world texture's resolution (pixels per cell side) from how long
-/// rendering takes. The renderer rounds material boundaries at this
-/// resolution, so higher looks smoother; fast machines get 4×, while slow
-/// ones and the single-threaded web build step down to stay smooth.
+/// Picks the world texture's resolution (pixels per cell side). The
+/// renderer adds detail per pixel, so the ideal is one texture pixel per
+/// screen pixel; the governor aims for that, stepping down when rendering
+/// takes too long (slow machines and the single-threaded web build).
 struct ScaleGovernor {
     scale: usize,
-    /// Highest scale allowed: lowered when stepping up overshot the budget,
-    /// so it doesn't flip back and forth. Reset on scene change.
+    /// Highest scale allowed: lowered when a scale overshot the budget, so
+    /// it doesn't flip back and forth. Reset on scene change.
     ceiling: usize,
+    /// Screen pixels per cell, rounded up: more than this is wasted.
+    limit: usize,
     avg_ms: f32,
     frames: u32,
     view_cells: usize,
@@ -73,15 +75,15 @@ struct ScaleGovernor {
 
 impl ScaleGovernor {
     const MIN: usize = 2;
-    const MAX: usize = 4;
+    const MAX: usize = 16;
     /// Render time per frame to stay under.
     const BUDGET_MS: f32 = 8.0;
     /// Rough share of render time that doesn't grow with resolution
     /// (per-cell shading, bloom).
-    const FIXED_SHARE: f32 = 0.4;
+    const FIXED_SHARE: f32 = 0.3;
 
     fn new() -> Self {
-        Self { scale: 3, ceiling: Self::MAX, avg_ms: 0.0, frames: 0, view_cells: 0 }
+        Self { scale: 4, ceiling: Self::MAX, limit: Self::MAX, avg_ms: 0.0, frames: 0, view_cells: 0 }
     }
 
     /// Lets it try higher scales again: on a new scene, or when the view's
@@ -98,19 +100,37 @@ impl ScaleGovernor {
         self.view_cells = cells;
     }
 
+    /// Caps the scale at the on-screen size of a cell, in physical pixels.
+    fn set_screen_pixels_per_cell(&mut self, px: f32) {
+        let limit = (px.ceil() as usize).clamp(Self::MIN, Self::MAX);
+        if limit != self.limit {
+            self.limit = limit;
+            if self.scale > limit {
+                self.change(limit);
+            }
+        }
+    }
+
     fn record(&mut self, ms: f32) {
         self.avg_ms = if self.frames == 0 { ms } else { 0.9 * self.avg_ms + 0.1 * ms };
         self.frames += 1;
-        if self.frames < 30 {
+        if self.frames < 20 {
             return; // let the average settle after a change
         }
-        let ratio = |to: usize| (to * to) as f32 / (self.scale * self.scale) as f32;
-        let predicted_up = self.avg_ms * (Self::FIXED_SHARE + (1.0 - Self::FIXED_SHARE) * ratio(self.scale + 1));
+        // Render time is roughly fixed + per pixel, so predict each scale
+        // from this one and take the largest that fits.
+        let now = (self.scale * self.scale) as f32;
+        let predict = |to: usize| self.avg_ms * (Self::FIXED_SHARE + (1.0 - Self::FIXED_SHARE) * (to * to) as f32 / now);
+        let fits = (Self::MIN..=Self::MAX).rev().find(|&s| predict(s) < Self::BUDGET_MS).unwrap_or(Self::MIN);
         if self.avg_ms > Self::BUDGET_MS && self.scale > Self::MIN {
-            self.ceiling = self.scale - 1;
-            self.change(self.scale - 1);
-        } else if self.scale < self.ceiling && predicted_up < Self::BUDGET_MS {
-            self.change(self.scale + 1);
+            let to = fits.min(self.scale - 1);
+            self.ceiling = to;
+            self.change(to);
+        } else {
+            let to = fits.min(self.ceiling).min(self.limit);
+            if to > self.scale {
+                self.change(to);
+            }
         }
     }
 
@@ -309,6 +329,9 @@ struct SandboxApp {
     brush_radius: i32,
     playing: bool,
     ticks_per_frame: u32,
+    /// Real time not yet simulated: the sim steps at a fixed 60 Hz
+    /// whatever the display's refresh rate.
+    sim_accum: f32,
     step_once: bool,
     show_velocity: bool,
     selected: Option<(usize, usize)>,
@@ -351,6 +374,7 @@ impl SandboxApp {
             brush_radius: 2,
             playing: true,
             ticks_per_frame: 1,
+            sim_accum: 0.0,
             step_once: false,
             show_velocity: false,
             selected: None,
@@ -674,7 +698,7 @@ impl SandboxApp {
                     self.step_once = true;
                 }
             });
-            ui.add(egui::Slider::new(&mut self.ticks_per_frame, 1..=8).text("ticks/frame"));
+            ui.add(egui::Slider::new(&mut self.ticks_per_frame, 1..=8).text("ticks per step"));
             ui.label(
                 egui::RichText::new(format!(
                     "tick {}   ·   render {}× {:.1} ms",
@@ -787,6 +811,7 @@ impl SandboxApp {
                     (c1.y.ceil() as i64 + 1).max(1) as usize,
                 );
                 self.scale.view_changed((region.2 - region.0) * (region.3 - region.1));
+                self.scale.set_screen_pixels_per_cell(px * ctx.pixels_per_point());
                 let opts = RenderOptions {
                     overlay: self.overlay,
                     bloom: self.bloom,
@@ -1027,7 +1052,21 @@ impl eframe::App for SandboxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.read_keyboard(ctx);
         if self.playing {
-            self.step_sim(self.ticks_per_frame);
+            // Fixed 60 Hz steps; after a long stall, drop the backlog rather
+            // than fast-forwarding through it.
+            const STEP: f32 = 1.0 / 60.0;
+            const MAX_STEPS: u32 = 4;
+            self.sim_accum += ctx.input(|i| i.stable_dt).min(0.1);
+            let mut steps = 0;
+            while self.sim_accum >= STEP {
+                if steps == MAX_STEPS {
+                    self.sim_accum = 0.0;
+                    break;
+                }
+                self.step_sim(self.ticks_per_frame);
+                self.sim_accum -= STEP;
+                steps += 1;
+            }
         } else if self.step_once {
             self.step_sim(1);
             self.step_once = false;
