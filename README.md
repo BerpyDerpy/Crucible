@@ -1,5 +1,7 @@
 # crucible
 
+[![CI](https://github.com/BerpyDerpy/Crucible/actions/workflows/ci.yml/badge.svg)](https://github.com/BerpyDerpy/Crucible/actions/workflows/ci.yml)
+
 crucible is a custom engine designed for procedural magic systems. the goal is to move away from hardcoded skills and instead let player abilities emerge from the physics of the world.
 
 ### motivation

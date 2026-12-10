@@ -100,42 +100,40 @@ impl Grid {
         &self.phase_events
     }
 
-    fn neighborhood_at(&self, x: usize, y: usize) -> Neighborhood {
-        let view = |dx: i32, dy: i32| -> NeighborView {
-            let nx = x as i32 + dx;
-            let ny = y as i32 + dy;
-            if !self.in_bounds(nx, ny) {
-                return NeighborView::ABSENT;
-            }
-            NeighborView {
-                cell: self.cells[self.index(nx as usize, ny as usize)],
-                present: true,
-            }
-        };
-        Neighborhood {
-            north: view(0, -1),
-            south: view(0, 1),
-            east: view(1, 0),
-            west: view(-1, 0),
+    /// Rules for one row of cells, written into that row's slice of the
+    /// write buffer. Reads only the immutable pre-tick snapshot, so rows are
+    /// independent and can run in parallel.
+    fn rules_for_row(cells: &[Cell], w: usize, h: usize, cfg: &PhysicsConfig, y: usize, out: &mut [RuleOutput]) {
+        for (x, slot) in out.iter_mut().enumerate() {
+            *slot = apply_all(&cells[y * w + x], &neighborhood(cells, w, h, x, y), cfg);
         }
     }
 
     pub fn tick(&mut self) {
+        let (w, h, cfg) = (self.width, self.height, self.config);
+
         // 1. Derive pressure from current amount + temperature *before* any
         //    rule reads neighbors. This makes pressure a pure function of
         //    state; the rules see a consistent snapshot.
-        for idx in 0..self.cells.len() {
-            let new_p = compute_pressure(&self.cells[idx], &self.config);
-            self.cells[idx].pressure = new_p;
-        }
-
         // 2. Read-only pass: each rule sees the same pre-tick state.
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let idx = self.index(x, y);
-                let cell = self.cells[idx];
-                let neighborhood = self.neighborhood_at(x, y);
-                self.writes[idx] = apply_all(&cell, &neighborhood, &self.config);
+        //
+        // Both are embarrassingly parallel (rayon on native, serial on web).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            self.cells.par_iter_mut().for_each(|c| c.pressure = compute_pressure(c, &cfg));
+            let cells = &self.cells;
+            self.writes
+                .par_chunks_mut(w)
+                .enumerate()
+                .for_each(|(y, row)| Self::rules_for_row(cells, w, h, &cfg, y, row));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.cells.iter_mut().for_each(|c| c.pressure = compute_pressure(c, &cfg));
+            let cells = &self.cells;
+            for (y, row) in self.writes.chunks_mut(w).enumerate() {
+                Self::rules_for_row(cells, w, h, &cfg, y, row);
             }
         }
 
@@ -412,7 +410,7 @@ impl Grid {
             // for the liquid above to fall into, so the bubble rises
             // instead of being shoved sideways forever.
             let bubble = is_liquid_at(self, xi + dx, yi - down);
-            let head_behind = is_liquid_at(self, xi - dx, yi - down);
+            let head_behind = self.head_behind(xi, yi, dx, down);
             if bubble || !(pressed || head_behind || self.downhill(xi, yi, dx, down)) {
                 continue;
             }
@@ -454,6 +452,26 @@ impl Grid {
         reach
     }
 
+    /// Communicating vessels: is any column in the contiguous run of liquid
+    /// behind us (opposite `dx`, along this row) taller than ours? If so,
+    /// its weight pushes us toward the gas ahead. Only looking at the
+    /// immediate neighbour leaves water frozen in a staircase; following
+    /// the whole connected run lets a reservoir level out flat.
+    fn head_behind(&self, x: i32, y: i32, dx: i32, down: i32) -> bool {
+        const REACH: i32 = 64;
+        let liquid = |cx: i32, cy: i32| self.cell_at(cx, cy).is_some_and(|c| c.material.is_liquid());
+        for k in 1..=REACH {
+            let bx = x - k * dx;
+            if !liquid(bx, y) {
+                return false;
+            }
+            if liquid(bx, y - down) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Is there a drop within a few cells in direction `dx`, across open
     /// gas? That's "downhill" for a thin film of liquid.
     fn downhill(&self, x: i32, y: i32, dx: i32, down: i32) -> bool {
@@ -485,6 +503,18 @@ impl Grid {
             let _ = self.try_move(x, y, side, 0, Displace::OtherGas);
         }
     }
+}
+
+/// The four orthogonal neighbours of (x, y); off-grid reads as solid.
+fn neighborhood(cells: &[Cell], w: usize, h: usize, x: usize, y: usize) -> Neighborhood {
+    let view = |dx: i32, dy: i32| -> NeighborView {
+        let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+        if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+            return NeighborView::ABSENT;
+        }
+        NeighborView { cell: cells[ny as usize * w + nx as usize], present: true }
+    };
+    Neighborhood { north: view(0, -1), south: view(0, 1), east: view(1, 0), west: view(-1, 0) }
 }
 
 #[derive(Clone, Copy)]

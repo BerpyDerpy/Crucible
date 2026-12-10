@@ -106,17 +106,33 @@ impl Renderer {
             self.prev_pressure[i] = p;
         }
 
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let (base, mut emit) = self.shade(grid, x, y, opts.time);
-                if self.flash[i] > 0.01 {
-                    emit = add(emit, scale([0.75, 0.88, 1.0], self.flash[i] * 0.9));
+        // Shade every cell. Rows are independent: parallel on native,
+        // serial on the web.
+        let mut base = std::mem::take(&mut self.base);
+        let mut emit = std::mem::take(&mut self.emit);
+        {
+            let this = &*self;
+            let shade_row = |(y, (brow, erow)): (usize, (&mut [Rgb], &mut [Rgb]))| {
+                for x in 0..w {
+                    let i = y * w + x;
+                    let (b, mut e) = this.shade(grid, x, y, opts.time);
+                    if this.flash[i] > 0.01 {
+                        e = add(e, scale([0.75, 0.88, 1.0], this.flash[i] * 0.9));
+                    }
+                    brow[x] = b;
+                    erow[x] = e;
                 }
-                self.base[i] = base;
-                self.emit[i] = emit;
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                use rayon::prelude::*;
+                base.par_chunks_mut(w).zip(emit.par_chunks_mut(w)).enumerate().for_each(shade_row);
             }
+            #[cfg(target_arch = "wasm32")]
+            base.chunks_mut(w).zip(emit.chunks_mut(w)).enumerate().for_each(shade_row);
         }
+        self.base = base;
+        self.emit = emit;
 
         if opts.bloom > 0.0 {
             // Two box-blur passes ≈ a soft Gaussian halo, ~7 cells wide.

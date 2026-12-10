@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>crucible: magic from physics</title>
+  <meta name="description" content="A falling-sand physics sandbox where spells are elementary effects and the moves emerge from the physics.">
+  <link data-trunk rel="rust" data-bin="sandbox" data-wasm-opt="2">
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #08080c; }
+    canvas { display: block; width: 100%; height: 100%; outline: none; }
+    #loading {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      color: #c8b4ff; font: 18px/1.4 system-ui, sans-serif; pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="crucible_canvas"></canvas>
+  <div id="loading">Loading crucible…</div>
+</body>
+</html>

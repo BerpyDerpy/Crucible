@@ -17,5 +17,16 @@ path = "src/bin/sandbox.rs"
 
 [dependencies]
 ordered-float = "3"
-eframe = { version = "0.29", features = ["wgpu"] }
+eframe = "0.29"
 egui = "0.29"
+
+# Native: wgpu renderer, and multithreaded simulation via rayon.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { version = "0.29", features = ["wgpu"] }
+rayon = "1"
+
+# Web: WebGL (eframe's default glow backend) for the widest browser
+# support, and the simulation runs single-threaded.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement"] }

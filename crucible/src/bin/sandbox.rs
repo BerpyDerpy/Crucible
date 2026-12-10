@@ -9,6 +9,7 @@ use crucible::spells::{Spell, cast};
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Vec2 as EVec2};
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -20,17 +21,55 @@ fn main() -> eframe::Result<()> {
         "crucible",
         native_options,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(theme());
+            apply_theme(&cc.egui_ctx);
             Ok(Box::new(SandboxApp::new()))
         }),
     )
+}
+
+/// Web entry point: attach to the page's canvas (see `index.html`).
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use eframe::wasm_bindgen::JsCast as _;
+    wasm_bindgen_futures::spawn_local(async {
+        let document = web_sys::window().expect("no window").document().expect("no document");
+        let canvas = document
+            .get_element_by_id("crucible_canvas")
+            .expect("page is missing #crucible_canvas")
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .expect("#crucible_canvas is not a canvas");
+        let result = eframe::WebRunner::new()
+            .start(
+                canvas,
+                eframe::WebOptions::default(),
+                Box::new(|cc| {
+                    apply_theme(&cc.egui_ctx);
+                    Ok(Box::new(SandboxApp::new()))
+                }),
+            )
+            .await;
+        if let Some(loading) = document.get_element_by_id("loading") {
+            match result {
+                Ok(()) => loading.remove(),
+                Err(e) => loading.set_inner_html(&format!("crucible failed to start: {e:?}")),
+            }
+        }
+    });
+}
+
+/// Always dark, regardless of the OS / browser light-mode preference:
+/// `set_visuals` alone only styles whichever theme egui currently follows.
+fn apply_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals(theme());
 }
 
 fn theme() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     let accent = Color32::from_rgb(150, 110, 230);
     v.selection.bg_fill = accent.linear_multiply(0.6);
-    v.selection.stroke = Stroke::new(1.0, accent);
+    // Text on selected widgets: must stay readable on the accent fill.
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(240, 232, 255));
     v.panel_fill = Color32::from_rgb(16, 15, 24);
     v.window_fill = Color32::from_rgb(20, 19, 30);
     v.extreme_bg_color = Color32::from_rgb(10, 10, 16);
@@ -507,7 +546,10 @@ impl SandboxApp {
             if self.mode == Mode::Play {
                 ui.label(egui::RichText::new("Skills").strong());
                 for (i, s) in Spell::ALL.iter().enumerate() {
-                    let text = egui::RichText::new(format!("{}  {}", i + 1, s.label())).color(spell_color(*s));
+                    // Skill colour when idle; the selection text colour when picked,
+                    // since e.g. blue on the purple highlight is unreadable.
+                    let color = if self.spell == *s { ui.visuals().selection.stroke.color } else { spell_color(*s) };
+                    let text = egui::RichText::new(format!("{}  {}", i + 1, s.label())).color(color);
                     ui.selectable_value(&mut self.spell, *s, text);
                 }
                 let i = self.spell_index();
@@ -744,11 +786,11 @@ impl SandboxApp {
                     if self.mode == Mode::Play {
                         let col = spell_color(self.spell);
                         let a = if self.casting.is_some() { 1.0 } else { 0.55 };
-                        painter.circle_stroke(pos, self.cast_radius() * view.px, Stroke::new(1.5, col.gamma_multiply(a)));
+                        painter.circle_stroke(pos, self.cast_radius() * view.px, Stroke::new(1.5_f32, col.gamma_multiply(a)));
                     } else {
                         let r = (self.brush_radius as f32 + 0.5) * view.px;
                         let snapped = view.to_screen(Vec2::new(c.x.floor() + 0.5, c.y.floor() + 0.5));
-                        painter.circle_stroke(snapped, r, Stroke::new(1.0, Color32::from_white_alpha(180)));
+                        painter.circle_stroke(snapped, r, Stroke::new(1.0_f32, Color32::from_white_alpha(180)));
                     }
                 }
                 if let Some((x, y)) = self.selected {
@@ -756,7 +798,7 @@ impl SandboxApp {
                         view.to_screen(Vec2::new(x as f32, y as f32)),
                         view.to_screen(Vec2::new(x as f32 + 1.0, y as f32 + 1.0)),
                     );
-                    painter.rect_stroke(r, 0.0, Stroke::new(1.5, Color32::WHITE));
+                    painter.rect_stroke(r, 0.0, Stroke::new(1.5_f32, Color32::WHITE));
                 }
 
                 if self.mode == Mode::Play {
@@ -815,7 +857,7 @@ impl SandboxApp {
                 let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
                 let tip = c.add(v.scale(stride as f32 * 0.4 / mag.max(1.0)));
                 let col = Color32::from_rgb(255, 255, 180);
-                painter.line_segment([view.to_screen(c), view.to_screen(tip)], Stroke::new(1.0, col));
+                painter.line_segment([view.to_screen(c), view.to_screen(tip)], Stroke::new(1.0_f32, col));
             }
         }
     }
@@ -851,7 +893,7 @@ impl SandboxApp {
             let selected = *s == self.spell;
             let col = spell_color(*s);
             painter.rect_filled(r, 10.0, Color32::from_rgba_unmultiplied(12, 10, 20, if selected { 230 } else { 170 }));
-            painter.rect_stroke(r, 10.0, Stroke::new(if selected { 2.5 } else { 1.0 }, if selected { col } else { col.gamma_multiply(0.35) }));
+            painter.rect_stroke(r, 10.0, Stroke::new(if selected { 2.5_f32 } else { 1.0 }, if selected { col } else { col.gamma_multiply(0.35) }));
             painter.circle_filled(r.center() - EVec2::new(0.0, 6.0), if selected { 13.0 } else { 10.0 }, col.gamma_multiply(if selected { 1.0 } else { 0.55 }));
             painter.text(r.left_top() + EVec2::new(7.0, 5.0), Align2::LEFT_TOP, format!("{}", i + 1), FontId::monospace(11.0), Color32::from_white_alpha(150));
             painter.text(r.center_bottom() - EVec2::new(0.0, 8.0), Align2::CENTER_BOTTOM, s.label(), FontId::proportional(12.0), Color32::from_white_alpha(if selected { 240 } else { 140 }));
@@ -869,7 +911,7 @@ impl SandboxApp {
             let c = area.center() - EVec2::new(0.0, area.height() * 0.25);
             let r = Rect::from_center_size(c, EVec2::new(360.0, 86.0));
             painter.rect_filled(r, 14.0, Color32::from_rgba_unmultiplied(12, 10, 20, 220));
-            painter.rect_stroke(r, 14.0, Stroke::new(1.5, Color32::from_rgb(200, 180, 255)));
+            painter.rect_stroke(r, 14.0, Stroke::new(1.5_f32, Color32::from_rgb(200, 180, 255)));
             painter.text(c - EVec2::new(0.0, 12.0), Align2::CENTER_CENTER, "Trial complete", FontId::proportional(28.0), Color32::WHITE);
             painter.text(c + EVec2::new(0.0, 22.0), Align2::CENTER_CENTER, format!("{:.0}:{:04.1}", (secs / 60.0).floor(), secs % 60.0), FontId::monospace(16.0), Color32::from_rgb(200, 180, 255));
         }
@@ -923,7 +965,7 @@ fn draw_player(painter: &egui::Painter, view: &View, p: &Entity, facing: f32, wa
         Pos2::new(tl.x + size.x * 0.95, bot),
         Pos2::new(tl.x + size.x * 0.05, bot),
     ];
-    painter.add(Shape::convex_polygon(body, cloak, Stroke::new(1.0, cloak_dark)));
+    painter.add(Shape::convex_polygon(body, cloak, Stroke::new(1.0_f32, cloak_dark)));
     // Arm toward the cast target (or resting).
     let shoulder = tl + EVec2::new(size.x * (0.5 + 0.15 * facing), size.y * 0.47);
     let hand = match casting {
@@ -964,6 +1006,6 @@ fn draw_flag(painter: &egui::Painter, view: &View, base: Vec2, time: f32, done: 
         points: pts,
         closed: true,
         fill: col.gamma_multiply(0.85),
-        stroke: Stroke::new(1.0, col).into(),
+        stroke: Stroke::new(1.0_f32, col).into(),
     }));
 }
