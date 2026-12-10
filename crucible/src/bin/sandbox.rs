@@ -393,6 +393,7 @@ impl SandboxApp {
         let keep_cfg = self.grid.width() > 1;
         self.scene = scene;
         self.grid = level.grid;
+        self.renderer.reset_history();
         if keep_cfg {
             self.grid.config = cfg;
         }
@@ -818,6 +819,7 @@ impl SandboxApp {
                     time: time as f32,
                     scale: self.scale.scale,
                     region: Some(region),
+                    view: Some((c0.x, c0.y, c1.x, c1.y)),
                 };
                 let t0 = now_ms();
                 self.renderer.render(&self.grid, &opts);
@@ -869,7 +871,9 @@ impl SandboxApp {
                     self.emit_cast_particles();
                     let speed = self.player.velocity.x.abs();
                     self.walk_phase += speed * dt * 60.0 * 0.9;
-                    draw_player(&painter, &view, &self.player, self.facing, self.walk_phase, self.casting);
+                    let c = self.player_center();
+                    let light = self.renderer.light_at(c.x, c.y);
+                    draw_player(&painter, &view, &self.player, self.facing, self.walk_phase, self.casting, light);
                     if let Some((cx, cy)) = self.casting {
                         self.draw_beam(&painter, &view, Vec2::new(cx, cy), time as f32);
                     }
@@ -1084,14 +1088,21 @@ impl eframe::App for SandboxApp {
 }
 
 /// A small hooded mage: cloak, head, eye, swinging legs, and an arm that
-/// reaches toward whatever they're casting at.
-fn draw_player(painter: &egui::Painter, view: &View, p: &Entity, facing: f32, walk: f32, casting: Option<(f32, f32)>) {
+/// reaches toward whatever they're casting at. `light` is the world's light
+/// at the player (see `Renderer::light_at`), so they darken in caves and
+/// warm up beside fire like the terrain around them.
+#[allow(clippy::too_many_arguments)]
+fn draw_player(painter: &egui::Painter, view: &View, p: &Entity, facing: f32, walk: f32, casting: Option<(f32, f32)>, light: [f32; 3]) {
     let s = view.px;
     let tl = view.to_screen(p.position);
     let size = EVec2::new(p.size.x * s, p.size.y * s);
-    let cloak = Color32::from_rgb(112, 72, 178);
-    let cloak_dark = Color32::from_rgb(64, 38, 110);
-    let skin = Color32::from_rgb(240, 214, 180);
+    let lit = |r: u8, g: u8, b: u8| {
+        let ch = |v: u8, m: f32| (v as f32 * m).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(ch(r, light[0]), ch(g, light[1]), ch(b, light[2]))
+    };
+    let cloak = lit(112, 72, 178);
+    let cloak_dark = lit(64, 38, 110);
+    let skin = lit(240, 214, 180);
 
     // Legs.
     let swing = walk.sin() * 0.45;

@@ -8,24 +8,35 @@
 //!
 //! 1. **Cells**: each cell becomes a [`Layer`], the light it adds plus how
 //!    much of the backdrop shows through it, per channel. Earth darkens
-//!    with distance from open air and gets moss on exposed tops. Water is
+//!    with distance from open air and gets moss on exposed tops (which
+//!    heat burns off for good, charring the ground). Water is
 //!    lit from above (redder light dies off first, so deep water is dark
-//!    blue), lets a little of the backdrop through, and foams where it
+//!    blue), lets a little of the backdrop through (as does ice), and foams where it
 //!    runs fast. Each cell also sets inputs for the per-pixel effects
 //!    ([`Fx`]): steam density, flame strength, heat haze, and glow.
 //! 2. **Emission** from hot solids and water glows in place along a
 //!    blackbody ramp. Fire and hot gas glow through bloom only, and are
 //!    drawn as flames.
 //! 3. **Bloom**: the emission plus glow is blurred and added back.
-//! 4. **Composition** at `scale` pixels per cell: material boundaries
+//! 4. **Light map**: sky light pours in from open air and fades into caves.
+//!    Fire and hot cells cast coloured light that crosses air, dims in
+//!    steam and water and stops at solids. Surfaces, steam, grass and drops
+//!    are multiplied by it, and [`Renderer::light_at`] gives it to sprites.
+//! 5. **Composition** at `scale` pixels per cell: material boundaries
 //!    become anti-aliased contours about one pixel wide, colours blend
 //!    smoothly within a material, and detail the grid can't hold is added
-//!    per pixel: world-space soil with pebbles; caustics, froth, a bright
-//!    surface line and refraction on water; airborne drops as streaks;
-//!    steam as billows broken up by rising noise; flames as tongues of
+//!    per pixel: world-space soil with strata, pebbles and boulders, edges
+//!    that catch the sky and a cool rim where they face the moon, and grass
+//!    blades swaying on exposed tops (drying, then dying off, on scorched
+//!    ground); ice with cloudy depth, wandering cracks, frosted edges and
+//!    glints; caustics, froth, a bright surface line glittering in the
+//!    moonlight and refraction on water; airborne drops as streaks; steam
+//!    as billows broken up by rising noise; flames as tongues of
 //!    upward-scrolling turbulence, with embers; and shimmer behind hot air
-//!    and shock fronts. Behind it all is a dusk sky with stars and two
-//!    mountain ranges, or a cave wall underground.
+//!    and shock fronts.
+//! 6. **Backdrop**: a night sky with stars and a haloed moon, and three
+//!    mountain ranges that scroll with parallax (slower the farther),
+//!    with moonlit rims and valley fog; a cave wall underground.
 
 use crate::cell::Material;
 use crate::grid::Grid;
@@ -52,11 +63,16 @@ pub struct RenderOptions {
     /// Cells to draw, as `(x0, y0, x1, y1)` (end exclusive); `None` for the
     /// whole grid. A camera showing part of the world only pays for that part.
     pub region: Option<(usize, usize, usize, usize)>,
+    /// What the camera actually shows, as `(x0, y0, x1, y1)` in cells with
+    /// sub-cell precision. Places the parallax backdrop and the moon, so
+    /// they glide with a smoothly moving camera instead of stepping a cell
+    /// at a time with `region`. `None`: the region itself.
+    pub view: Option<(f32, f32, f32, f32)>,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { overlay: Overlay::None, bloom: 1.0, time: 0.0, scale: 1, region: None }
+        Self { overlay: Overlay::None, bloom: 1.0, time: 0.0, scale: 1, region: None, view: None }
     }
 }
 
@@ -91,6 +107,14 @@ const EDGE_PIXELS: f32 = 1.0;
 
 /// Procedural textures repeat every this many cells.
 const TILE_CELLS: usize = 64;
+/// Texels per cell side of the procedural textures. Built once at this
+/// resolution and sampled at whatever scale is drawn, so changing scale
+/// doesn't rebuild them. Lower on the web, where building is
+/// single-threaded and scales stay low.
+#[cfg(not(target_arch = "wasm32"))]
+const TEX_RES: usize = 16;
+#[cfg(target_arch = "wasm32")]
+const TEX_RES: usize = 8;
 
 /// Share of the backdrop seen through a body of water.
 const WATER_SEE_THROUGH: Rgb = [0.16, 0.42, 0.6];
@@ -141,6 +165,17 @@ const FX_HAZE: u8 = 4;
 /// counting noise displacement and the smoothing kernel.
 const FX_REACH: usize = 2;
 
+/// Cells around the drawn region the light map covers: lights this far
+/// off screen still reach into view.
+const LIGHT_MARGIN: usize = 24;
+/// How strongly point light (fire, hot matter) brightens what it falls on,
+/// relative to open-sky ambient.
+const LIGHT_GAIN: f32 = 2.6;
+/// Ambient never drops below these: open cells under cover (caves), and
+/// solid ground (whose cut face must stay readable).
+const CAVE_AMBIENT: f32 = 0.18;
+const SOLID_AMBIENT: f32 = 0.45;
+
 /// Bits in `Renderer::block_flags`, describing the 4×4 cells a run of
 /// output pixels blends (see `Renderer::classify_blocks`).
 const B_CLEAR: u8 = 1;
@@ -148,6 +183,53 @@ const B_OPAQUE: u8 = 2;
 const B_UNIFORM: u8 = 4;
 const B_CAVE: u8 = 8;
 const B_LIT: u8 = 16;
+
+/// The mountain ranges behind the world, far to near. Each scrolls at
+/// `parallax` times the camera's speed (1 would be glued to the world)
+/// and sits `base` of the way down the world, up to `height` cells taller
+/// at its peaks.
+struct Range {
+    parallax: f32,
+    base: f32,
+    height: f32,
+    /// Silhouette colour (sRGB), before fog.
+    colour: Rgb,
+    /// How much valley fog fills its lower slopes.
+    fog: f32,
+    /// Strength of the moonlit rim along slopes facing the moon.
+    rim: f32,
+}
+
+const RANGES: [Range; 3] = [
+    Range { parallax: 0.1, base: 0.74, height: 20.0, colour: [0.12, 0.11, 0.22], fog: 0.35, rim: 0.07 },
+    Range { parallax: 0.25, base: 0.8, height: 12.0, colour: [0.075, 0.065, 0.13], fog: 0.35, rim: 0.08 },
+    Range { parallax: 0.45, base: 0.87, height: 8.0, colour: [0.04, 0.035, 0.07], fog: 0.2, rim: 0.04 },
+];
+/// How far (cells) below a ridge line its moonlit rim reaches.
+const RIM_REACH: f32 = 0.7;
+/// Vertical parallax relative to horizontal: distant ranges drift down
+/// less than the world when the camera drops, but not by the full amount
+/// (which would sink them behind the ground in a low, close-up view).
+const VERTICAL_PARALLAX: f32 = 0.35;
+/// Stars and the sky gradient scroll at this share of camera speed.
+const SKY_PARALLAX: f32 = 0.1;
+/// Screen-space direction the moonlight comes from (x right, y down).
+const MOON_DIR: [f32; 2] = [0.45, -0.893];
+/// How far the moon's glow reaches, in moon radii.
+const HALO_RADII: f32 = 5.5;
+/// Moonlight's colour relative to the neutral sky ambient: cool.
+const MOON_TINT: Rgb = [0.8, 0.92, 1.15];
+
+/// Ground temperature (K) at which grass starts to dry, and where it has
+/// burnt off completely.
+const SCORCH_TEMP: (f32, f32) = (340.0, 600.0);
+
+/// A star this frame, at cell-centre coordinates in the world image.
+#[derive(Clone, Copy)]
+struct Star {
+    pos: [f32; 2],
+    bright: f32,
+}
 
 /// A rising ember, `(x, y)` in cell-centre coordinates.
 #[derive(Clone, Copy)]
@@ -191,6 +273,15 @@ pub struct Renderer {
     /// in thirds of a cell (3-4 chamfer); 0 for open cells.
     open_dist: Vec<u16>,
     drops: Vec<Drop>,
+    /// Light map, per cell: what a surface's colour is multiplied by.
+    /// 1 is open-sky ambient; caves are darker, fire-lit ground brighter
+    /// and warmer. Valid over `light_rect`.
+    light: Vec<Rgb>,
+    light_rect: (usize, usize, usize, usize),
+    light_width: usize,
+    /// Scratch for the light pass: point light (rgb) and sky light.
+    light_tmp: Vec<[f32; 4]>,
+    light_blur: Vec<Rgb>,
     /// Per 4×4 block, indexed by its top-left-but-one cell `(x0, y0)` as
     /// `(y0 + 1) * (w + 1) + x0 + 1` (x0, y0 may be -1): `B_*` flags, and
     /// the `FX_*` effects that may reach its four central cells.
@@ -207,19 +298,43 @@ pub struct Renderer {
     haze_f: Vec<f32>,
     steam_tmp: Vec<f32>,
     sparks: Vec<Spark>,
-    // Per output column / row, for the backdrop.
-    ridge_far: Vec<f32>,
-    ridge_near: Vec<f32>,
-    /// Per output row, in linear light: sky, far-ridge and near-ridge colour.
-    sky_rows: Vec<[Rgb; 3]>,
+    /// How burnt each earth cell's surface is, 0..1: the most heat it has
+    /// seen, remembered across frames so grass doesn't grow back on
+    /// scorched ground. Cleared where a cell stops being earth, and by
+    /// [`Renderer::reset_history`].
+    scorch: Vec<f32>,
+    /// `scorch` as the grass samples it: earth cells' own value, and air
+    /// cells take the earth below them (where the blades grow).
+    scorch_f: Vec<f32>,
+    // Backdrop, per output column / row.
+    /// Per output column from `ridge_px0`: each range's ridge line (cells
+    /// from the top, in the world image) then its moonlit-rim strength.
+    ridges: Vec<[f32; 6]>,
+    ridge_px0: usize,
+    /// The ridge lines at every few columns, which `ridges` joins up.
+    ridge_coarse: Vec<[f32; 3]>,
+    /// Per output row from `sky_row0`, in linear light: sky, then each
+    /// range's colour.
+    sky_rows: Vec<[Rgb; 4]>,
+    sky_row0: usize,
+    stars: Vec<Star>,
+    /// Moon centre (cell-centre coordinates) and radius, in cells.
+    moon: [f32; 3],
     /// Interpolation weights for each pixel position within a cell.
     phases: Vec<Phase>,
     /// World-space textures, one tile of `TILE_CELLS` cells square at the
     /// current scale. Rebuilt only when the scale changes.
-    soil_tex: Vec<f32>,
+    /// Soil detail: a colour multiplier (grain, strata, contact shadows)
+    /// in `[0..3]`, then stone coverage and stone brightness.
+    soil_tex: Vec<[f32; 5]>,
     cave_tex: Vec<f32>,
     foam_tex: Vec<f32>,
-    tex_scale: usize,
+    /// Brightness multiplier for ice: cloudy depth and crack lines.
+    ice_tex: Vec<f32>,
+    /// For each pixel column within a texture tile at the current scale,
+    /// the texel column it samples; `tex_cols_scale` is that scale.
+    tex_cols: Vec<u32>,
+    tex_cols_scale: usize,
     out_w: usize,
     out_h: usize,
     region: (usize, usize, usize, usize),
@@ -236,9 +351,38 @@ impl Renderer {
         (self.out_w, self.out_h)
     }
 
+    /// Forgets what earlier frames left behind (scorched ground, shock
+    /// flashes). Call when a new level replaces the grid.
+    pub fn reset_history(&mut self) {
+        self.scorch.clear();
+        self.prev_pressure.clear();
+        self.flash.clear();
+    }
+
     /// Cells covered by the last rendered image, as `(x0, y0, x1, y1)`.
     pub fn region(&self) -> (usize, usize, usize, usize) {
         self.region
+    }
+
+    /// Light falling at grid position (x, y) in the last rendered frame, as
+    /// a per-channel multiplier for sRGB colours (1 = open-sky ambient), so
+    /// sprites drawn over the world can be lit like it. 1 outside the area
+    /// the light map covered.
+    pub fn light_at(&self, x: f32, y: f32) -> [f32; 3] {
+        let (x0, y0, x1, y1) = self.light_rect;
+        let w = self.light_width;
+        if self.light.is_empty() || x1 <= x0 + 1 || y1 <= y0 + 1 {
+            return [1.0; 3];
+        }
+        // Cell centres sit at +0.5.
+        let (u, v) = ((x - 0.5).clamp(x0 as f32, (x1 - 1) as f32 - 1e-3), (y - 0.5).clamp(y0 as f32, (y1 - 1) as f32 - 1e-3));
+        let (cx, cy) = (u as usize, v as usize);
+        let (fx, fy) = (u - cx as f32, v - cy as f32);
+        let at = |x: usize, y: usize| self.light[y * w + x];
+        let top = mix(at(cx, cy), at((cx + 1).min(x1 - 1), cy), fx);
+        let bottom = mix(at(cx, (cy + 1).min(y1 - 1)), at((cx + 1).min(x1 - 1), (cy + 1).min(y1 - 1)), fx);
+        // Linear-light multiplier → sRGB multiplier.
+        mix(top, bottom, fy).map(|m| m.max(0.0).powf(1.0 / 2.2).min(3.0))
     }
 
     /// Renders `grid` into `self.pixels`: row-major, `size()` pixels, which
@@ -247,8 +391,6 @@ impl Renderer {
         let (w, h) = (grid.width(), grid.height());
         let n = w * h;
         let s = opts.scale.max(1);
-        // Full-world image size; the region is a window into it.
-        let (ow, oh) = (w * s, h * s);
         let (rx0, ry0, rx1, ry1) = match opts.region {
             Some((x0, y0, x1, y1)) => {
                 let (x1, y1) = (x1.min(w), y1.min(h));
@@ -302,6 +444,42 @@ impl Renderer {
             self.flash[i] = (self.flash[i] * SHOCK_DECAY).max(hit);
             self.prev_pressure[i] = p;
             self.class[i] = class_of(cells[i].material);
+        }
+        // Scorch: the hottest each earth cell (or the air on it) has been.
+        if self.scorch.len() != n {
+            self.scorch.clear();
+            self.scorch.resize(n, 0.0);
+        }
+        for i in 0..n {
+            let c = &cells[i];
+            if c.material != Material::Earth {
+                self.scorch[i] = 0.0;
+                continue;
+            }
+            let mut heat = c.temperature;
+            if i >= w {
+                let a = &cells[i - w];
+                if a.material == Material::Fire {
+                    heat = heat.max(SCORCH_TEMP.1);
+                } else if !a.props().is_solid {
+                    heat = heat.max(a.temperature);
+                }
+            }
+            let burn = ((heat - SCORCH_TEMP.0) / (SCORCH_TEMP.1 - SCORCH_TEMP.0)).clamp(0.0, 1.0);
+            self.scorch[i] = self.scorch[i].max(burn);
+        }
+        self.scorch_f.resize(n, 0.0);
+        for y in sy0..sy1 {
+            for x in sx0..sx1 {
+                let i = y * w + x;
+                self.scorch_f[i] = if self.class[i] == EARTH {
+                    self.scorch[i]
+                } else if y + 1 < h && self.class[i + w] == EARTH {
+                    self.scorch[i + w]
+                } else {
+                    0.0
+                };
+            }
         }
 
         // 1. Shade the cells in and around the region. Rows are independent:
@@ -389,31 +567,20 @@ impl Renderer {
         }
 
         self.classify_blocks(grid, (rx0, ry0, rx1, ry1), opts.bloom > 0.0);
+        self.light_pass(grid, (rx0, ry0, rx1, ry1), opts.time);
 
         // 4. Backdrop geometry, once per output column and row.
-        let sf = s as f32;
-        self.ridge_far.clear();
-        self.ridge_near.clear();
-        for px in 0..ow {
-            let xf = (px as f32 + 0.5) / sf - 0.5;
-            self.ridge_far.push(ridge(xf, h, 0.62, 0.10, 0.021, 1.0));
-            self.ridge_near.push(ridge(xf, h, 0.74, 0.08, 0.034, 4.2));
-        }
-        self.sky_rows.clear();
-        for py in 0..oh {
-            let t = ((py as f32 + 0.5) / sf / h as f32).clamp(0.0, 1.0);
-            let sky = mix([0.03, 0.04, 0.095], [0.17, 0.10, 0.21], t.powf(1.4));
-            let far = mix(sky, [0.11, 0.08, 0.16], 0.6);
-            let near = mix(sky, [0.06, 0.045, 0.09], 0.85);
-            self.sky_rows.push([lin(sky), lin(far), lin(near)]);
-        }
+        self.place_backdrop(w, h, s, (rx0, ry0, rx1, ry1), opts);
 
         // 5. Compose the output image.
         self.phases.clear();
         self.phases.extend((0..s).map(|r| Phase::new(r, s)));
-        if self.tex_scale != s {
-            self.tex_scale = s;
-            self.build_textures(s);
+        if self.soil_tex.is_empty() {
+            self.build_textures(TEX_RES);
+        }
+        if self.tex_cols_scale != s {
+            self.tex_cols_scale = s;
+            self.tex_cols = (0..TILE_CELLS * s).map(|t| texel_of(t, s) as u32).collect();
         }
         let (rw, rh) = (self.out_w, self.out_h);
         self.pixels.resize(rw * rh, [0, 0, 0, 255]);
@@ -460,19 +627,37 @@ impl Renderer {
         let block_row = (y0 + 1) as usize * (w + 1);
         // Nearest four within the 4×4 block, in bilinear order.
         const NEAR: [usize; 4] = [5, 6, 9, 10];
+        // `tile` is a texture tile in output pixels; `tex_row` starts this
+        // row's texels, and `tex_cols` maps a pixel column within the tile
+        // to its texel column.
         let tile = TILE_CELLS * s;
-        let tile_row = (py % tile) * tile;
-        let star_row = py % s == s / 2;
+        let tex_row = texel_of(py % tile, s) * TILE_CELLS * TEX_RES;
+        let tex_cols = &self.tex_cols;
         let lut = srgb_lut();
+        // Stars that reach this row, and the span of it the moon's halo
+        // covers (in cell-centre coordinates; empty if none).
+        let stars: Vec<&Star> = self.stars.iter().filter(|st| ((v - st.pos[1]) * sf).abs() < 2.0).collect();
+        let halo_span = {
+            let [mu, mv, mr] = self.moon;
+            let (hr, dv) = (mr * HALO_RADII, v - mv);
+            if dv.abs() < hr {
+                let half = (hr * hr - dv * dv).sqrt();
+                (mu - half, mu + half)
+            } else {
+                (1.0, 0.0)
+            }
+        };
         // Heat shimmer: the part of the wave that's the same along a row,
         // and the weakest haze that moves a pixel by at least half.
         let row_wave = fsin(v * 5.3 - time * 13.0) * 0.4;
         let min_haze = (0.5 / (0.3 * sf)).max(0.01);
-        // This row's sky, far-ridge and near-ridge colours, as sRGB × 255
+        // This row's sky and mountain-range colours, as sRGB × 255
         // ready for dither (`as u8` after adding [0, 1) rounds).
-        let flat_sky = self.sky_rows[py].map(|c| tonemap(c).map(|x| lut[(x.clamp(0.0, 1.0) * (LUT_N - 1) as f32) as usize]));
+        let flat_sky = self.sky_rows[py - self.sky_row0].map(|c| tonemap(c).map(|x| lut[(x.clamp(0.0, 1.0) * (LUT_N - 1) as f32) as usize]));
         let cave_col = lin([0.085, 0.06, 0.05]);
         let rim_col = lin([0.75, 0.9, 1.0]);
+        let stone_col = lin(STONE);
+        let soil_luma = luma(lin([0.34, 0.24, 0.17]));
         let drop_col = scale(lin([0.5, 0.72, 0.95]), 0.45);
         let froth_col = scale(lin([0.82, 0.88, 0.94]), 0.6);
         let drops: Vec<&Drop> = self.drops.iter().filter(|d| v >= d.bounds[1] && v <= d.bounds[3]).collect();
@@ -560,36 +745,44 @@ impl Renderer {
                 }
             }
             // Open sky with nothing in front: just the backdrop. Away from
-            // ridge edges and stars it's one of three flat colours,
-            // encoded once per row.
+            // ridge lines and their rims, stars and the moon, it's one of
+            // four flat colours, encoded once per row.
             if sky && plain_row {
-                let far = (v - self.ridge_far[px]) * sf + 0.5;
-                let near = (v - self.ridge_near[px]) * sf + 0.5;
-                let flat = if star_row && sub == s / 2 {
-                    None
-                } else if near >= 1.0 {
-                    Some(2)
-                } else if near > 0.0 {
-                    None
-                } else if far <= 0.0 {
-                    Some(0)
-                } else if far >= 1.0 {
-                    Some(1)
-                } else {
-                    None
-                };
+                let r = &self.ridges[px - self.ridge_px0];
+                // The nearest range in front decides; none means sky.
+                let mut flat = None;
+                let mut behind_range = false;
+                for k in (0..3).rev() {
+                    let below = v - r[k];
+                    let cover = below * sf + 0.5;
+                    if cover > 0.0 {
+                        behind_range = true;
+                        if cover >= 1.0 && (r[3 + k] == 0.0 || below >= RIM_REACH) {
+                            flat = Some(k + 1);
+                        }
+                        break;
+                    }
+                }
+                if !behind_range && !(u >= halo_span.0 && u <= halo_span.1) && !stars.iter().any(|st| ((u - st.pos[0]) * sf).abs() < 2.0) {
+                    flat = Some(0);
+                }
                 let d = hash01(px, py, 23);
                 *out = match flat {
                     Some(k) => {
                         let e = flat_sky[k];
                         [(e[0] + d) as u8, (e[1] + d) as u8, (e[2] + d) as u8, 255]
                     }
-                    None => encode(lut, tonemap(self.backdrop(px, py, s, v, time, star_row && sub == s / 2)), d - 0.5),
+                    None => encode(lut, tonemap(self.backdrop(px, py, s, v, &stars)), d - 0.5),
                 };
                 continue;
             }
             let lin_w = [xp.lin[0] * yp.lin[0], xp.lin[1] * yp.lin[0], xp.lin[0] * yp.lin[1], xp.lin[1] * yp.lin[1]];
             let near = NEAR.map(|j| nb[j]);
+            // Light falling here, from the light map.
+            let illum: Rgb = {
+                let l = NEAR.map(|j| self.light[nb[j]]);
+                std::array::from_fn(|c| lin_w[0] * l[0][c] + lin_w[1] * l[1][c] + lin_w[2] * l[2][c] + lin_w[3] * l[3][c])
+            };
             let across = |col: &[f32; 4], wx: &[f32; 4]| col[0] * wx[0] + col[1] * wx[1] + col[2] * wx[2] + col[3] * wx[3];
 
             // Who owns this pixel, and where is the nearest boundary?
@@ -634,7 +827,7 @@ impl Renderer {
                     let margin = votes[first] - votes[second];
                     let (gx, gy) = (grad[first][0] - grad[second][0], grad[first][1] - grad[second][1]);
                     let slope = (gx * gx + gy * gy).sqrt().max(1e-4);
-                    Edge { second, dist: margin / slope, inward_y: gy / slope }
+                    Edge { second, dist: margin / slope, inward_x: gx / slope, inward_y: gy / slope }
                 });
                 (first, edge)
             };
@@ -647,20 +840,16 @@ impl Renderer {
             let cave: f32 = if opaque && !clear { 0.0 } else { (0..4).map(|j| lin_w[j] * self.covered[near[j]]).sum() };
             // `bx` is usually this pixel; refraction and shimmer move it.
             let backdrop_at = |bx: usize| -> Rgb {
-                let (bsub, btx) = if bx == px {
-                    (sub, tx)
+                let btx = if bx == px {
+                    tx
                 } else {
                     // Offsets are under a cell, so one wrap suffices.
-                    let d = bx as isize - px as isize;
-                    let wrap = |a: usize, m: usize| {
-                        let r = a as isize + d;
-                        (if r < 0 { r + m as isize } else if r >= m as isize { r - m as isize } else { r }) as usize
-                    };
-                    (wrap(sub, s), wrap(tx, tile))
+                    let r = (tx + bx) as isize - px as isize;
+                    (if r < 0 { r + tile as isize } else if r >= tile as isize { r - tile as isize } else { r }) as usize
                 };
-                let mut bg = self.backdrop(bx, py, s, v, time, star_row && bsub == s / 2);
+                let mut bg = self.backdrop(bx, py, s, v, &stars);
                 if cave > 0.0 {
-                    let wall = scale(cave_col, self.cave_tex[tile_row + btx]);
+                    let wall = mul(scale(cave_col, self.cave_tex[tex_row + tex_cols[btx] as usize]), illum);
                     bg = mix(bg, wall, cave);
                 }
                 bg
@@ -719,9 +908,49 @@ impl Renderer {
                     }
                     f
                 };
-                let mut light = [f[0], f[1], f[2]];
+                let mut light = mul([f[0], f[1], f[2]], illum);
+                // Where this group meets open air: distance to the edge (in
+                // cells, positive inside), how much the surface faces up, and
+                // how much it faces the moon (none under cover).
+                let air_edge = edge.and_then(|e| {
+                    let mine = k == first;
+                    let other = if mine { e.second } else { first };
+                    (other == GAS as usize).then(|| {
+                        let sign = if mine { 1.0 } else { -1.0 };
+                        let (ix, iy) = (e.inward_x * sign, e.inward_y * sign);
+                        let moon = (-(ix * MOON_DIR[0] + iy * MOON_DIR[1])).max(0.0) * (1.0 - cave);
+                        (e.dist * sign, iy, moon)
+                    })
+                });
                 if s > 1 && k == EARTH as usize {
-                    light = scale(light, self.soil_tex[tile_row + tx]);
+                    let t = &self.soil_tex[tex_row + tex_cols[tx] as usize];
+                    let soil = mul(light, [t[0], t[1], t[2]]);
+                    // Stones are their own grey, but share the soil's depth
+                    // shading (relative to plain topsoil).
+                    light = if t[3] > 0.0 {
+                        let depth = luma(light) / soil_luma;
+                        mix(soil, scale(stone_col, t[4] * depth), t[3])
+                    } else {
+                        soil
+                    };
+                    // Tops catch the sky, faces toward the moon catch a cool
+                    // rim, and undersides of overhangs darken.
+                    if let Some((d, up, moon)) = air_edge {
+                        let sky_rim = 0.2 * up.max(0.0) * (-(d / 0.12) * (d / 0.12)).exp();
+                        let moon_rim = 0.5 * moon * moon * (-(d / 0.2) * (d / 0.2)).exp();
+                        light = mul(light, add([1.0 + sky_rim; 3], scale(MOON_TINT, moon_rim)));
+                        light = scale(light, 1.0 - 0.4 * (-up).max(0.0) * (-(d / 0.4) * (d / 0.4)).exp());
+                    }
+                }
+                if s > 1 && k == ICE as usize {
+                    light = scale(light, self.ice_tex[tex_row + tex_cols[tx] as usize]);
+                    // Frosted edges, whitest on top and toward the moon.
+                    if let Some((d, up, moon)) = air_edge {
+                        let width = (1.5 / sf).max(0.1);
+                        let frost = (-(d / width) * (d / width)).exp() * (0.35 + 0.65 * up.max(0.0) + 0.4 * moon);
+                        light = add(light, scale(rim_col, frost * 0.45));
+                    }
+                    light = add(light, scale(rim_col, ice_glint(u, v, time, sf)));
                 }
                 let mut through = [f[3], f[4], f[5]];
                 if s > 1 && is_water {
@@ -731,23 +960,20 @@ impl Renderer {
                     if f[6] > 0.01 {
                         let drift = (time * 3.0 * sf) as usize % tile;
                         let ft = if tx + drift >= tile { tx + drift - tile } else { tx + drift };
-                        let froth = self.foam_tex[tile_row + ft];
+                        let froth = self.foam_tex[tex_row + tex_cols[ft] as usize];
                         let m = smoothstep(((froth - (1.0 - f[6])) / 0.2).clamp(0.0, 1.0));
-                        light = mix(light, froth_col, m);
+                        light = mix(light, mul(froth_col, illum), m);
                         through = scale(through, 1.0 - m);
                     }
                     // A bright line where the surface meets the air, strongest
-                    // on surfaces facing up.
-                    if let Some(e) = edge {
-                        let mine = k == first;
-                        let other = if mine { e.second } else { first };
-                        if other == GAS as usize {
-                            let d = if mine { e.dist } else { -e.dist };
-                            let up = if mine { e.inward_y } else { -e.inward_y }.max(0.0);
-                            let width = (1.2 / sf).max(0.08);
-                            let rim = (-(d / width) * (d / width)).exp() * (0.3 + 0.7 * up);
-                            light = add(light, scale(rim_col, rim * 0.55));
-                        }
+                    // on surfaces facing up, glittering where the moon
+                    // catches ripples.
+                    if let Some((d, up, moon)) = air_edge {
+                        let width = (1.2 / sf).max(0.08);
+                        let rim = (-(d / width) * (d / width)).exp() * (0.3 + 0.7 * up.max(0.0));
+                        let ripple = noise(u * 5.0 - time * 1.3, time * 0.6, 97);
+                        let glitter = smoothstep(((ripple - 0.68) / 0.2).clamp(0.0, 1.0)) * moon;
+                        light = add(light, scale(rim_col, rim * (0.55 + 0.9 * glitter)));
                     }
                 }
                 [back[0] * through[0] + light[0], back[1] * through[1] + light[1], back[2] * through[2] + light[2]]
@@ -755,6 +981,21 @@ impl Renderer {
             let mut c = layer(first);
             if let Some((second, t)) = blend {
                 c = mix(layer(second), c, t);
+            }
+
+            // Grass on earth that faces open sky.
+            if s > 1 && let Some(e) = edge {
+                let (gas, earth) = (GAS as usize, EARTH as usize);
+                if (first == gas && e.second == earth) || (first == earth && e.second == gas) {
+                    // Height above the surface, and how much it faces up.
+                    let (d, up) = if first == gas { (e.dist, -e.inward_y) } else { (-e.dist, e.inward_y) };
+                    if up > 0.5 && d > -0.1 && d < 0.6 {
+                        let burnt: f32 = (0..4).map(|j| lin_w[j] * self.scorch_f[near[j]]).sum();
+                        if burnt < 0.97 {
+                            c = grass(c, u, d.max(0.0), time, sf, illum, burnt);
+                        }
+                    }
+                }
             }
 
             // Steam: a smooth density field broken into billows by slowly
@@ -778,7 +1019,7 @@ impl Renderer {
                         let puff = d * (0.7 + 0.6 * m);
                         let cover = smoothstep(((puff - 0.05) / 0.45).clamp(0.0, 1.0)) * 0.93 * gas_share;
                         let shade = 0.72 + 0.22 * n + 0.4 * lift.max(0.0) - 0.25 * (-lift).max(0.0);
-                        c = mix(c, scale(steam_col, shade), cover);
+                        c = mix(c, mul(scale(steam_col, shade), illum), cover);
                     }
                 }
             }
@@ -788,7 +1029,7 @@ impl Renderer {
                 for j in 0..4 {
                     c = add(c, scale(self.emit[near[j]], lin_w[j]));
                     if opts.bloom > 0.0 {
-                        c = add(c, scale(self.bloom[near[j]], lin_w[j] * opts.bloom * 0.9));
+                        c = add(c, scale(self.bloom[near[j]], lin_w[j] * opts.bloom * 0.5));
                     }
                 }
             }
@@ -836,7 +1077,7 @@ impl Renderer {
                 let r = d.radius * (0.35 + 0.65 * t);
                 let cov = ((r - (qx * qx + qy * qy).sqrt()) * sf + 0.5).clamp(0.0, 1.0) * (0.15 + 0.85 * t * t);
                 if cov > 0.0 {
-                    c = mix(c, add(scale(c, 0.5), drop_col), cov);
+                    c = mix(c, add(scale(c, 0.5), mul(drop_col, illum)), cov);
                 }
             }
 
@@ -854,25 +1095,155 @@ impl Renderer {
         }
     }
 
-    /// Open-sky backdrop at output pixel (px, py), in linear light: dusk
-    /// gradient, two mountain ranges with anti-aliased silhouettes,
-    /// twinkling stars. `star_slot` says the pixel is a cell's centre,
-    /// where a star may sit.
-    fn backdrop(&self, px: usize, py: usize, s: usize, v: f32, time: f32, star_slot: bool) -> Rgb {
+    /// Lays out this frame's backdrop: where each mountain range's ridge
+    /// runs across the drawn columns (shifted for parallax) and how
+    /// strongly the moon catches it, the sky and range colours down each
+    /// row, the stars, and the moon.
+    fn place_backdrop(&mut self, w: usize, h: usize, s: usize, region: (usize, usize, usize, usize), opts: &RenderOptions) {
         let sf = s as f32;
-        let [sky, far_col, near_col] = self.sky_rows[py];
-        let far = ((v - self.ridge_far[px]) * sf + 0.5).clamp(0.0, 1.0);
-        let near = ((v - self.ridge_near[px]) * sf + 0.5).clamp(0.0, 1.0);
-        let mut c = mix(sky, far_col, far);
-        c = mix(c, near_col, near);
-        // Stars: one per lucky cell, a single point at the cell's centre.
-        if star_slot && far == 0.0 {
-            let (cx, cy) = (px / s, py / s);
-            let star = hash01(cx, cy, 7);
-            if star > 0.988 && (cy as f32) < 0.6 * (self.sky_rows.len() / s) as f32 {
-                let tw = 0.6 + 0.4 * (time * (1.5 + star * 3.0) + star * 40.0).sin();
-                let b = (star - 0.988) / 0.012 * 0.6 * tw;
+        let (wf, hf) = (w as f32, h as f32);
+        let (rx0, ry0, rx1, ry1) = region;
+        let (vx0, vy0, vx1, vy1) = opts.view.unwrap_or((rx0 as f32, ry0 as f32, rx1 as f32, ry1 as f32));
+        let (vw, vh) = ((vx1 - vx0).max(1.0), (vy1 - vy0).max(1.0));
+        let centre = [(vx0 + vx1) * 0.5, (vy0 + vy1) * 0.5];
+        // The ranges are laid out for a camera centred across the world and
+        // low down, where play views sit; elsewhere they shift by parallax.
+        let cam = [centre[0] - wf * 0.5, centre[1] - 0.75 * hf];
+        let shift = |k: f32| [(1.0 - k) * cam[0], (1.0 - k) * VERTICAL_PARALLAX * cam[1]];
+
+        // Ridge lines over the drawn columns (plus a cell each side, which
+        // refraction can reach): sampled four times a cell and joined by
+        // straight lines, which the peaks' straight flanks don't mind.
+        let px0 = rx0.saturating_sub(1) * s;
+        let px1 = (rx1 + 1).min(w) * s;
+        let step = (s / 4).max(1);
+        self.ridge_coarse.clear();
+        for i in 0..=(px1 - px0).div_ceil(step) {
+            let u = ((px0 + i * step) as f32 + 0.5) / sf - 0.5;
+            self.ridge_coarse.push(std::array::from_fn(|k| {
+                let sh = shift(RANGES[k].parallax);
+                RANGES[k].base * hf + sh[1] - RANGES[k].height * range_profile(k, u - sh[0])
+            }));
+        }
+        self.ridge_px0 = px0;
+        self.ridges.clear();
+        for o in 0..px1 - px0 {
+            let (a, b) = (self.ridge_coarse[o / step], self.ridge_coarse[o / step + 1]);
+            let t = (o % step) as f32 / step as f32;
+            self.ridges.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 0.0, 0.0, 0.0]);
+        }
+        // Moonlit rims, from each ridge's slope: brightest on slopes that
+        // face the moon, faint on flat crests.
+        let n = self.ridges.len();
+        for i in 0..n {
+            let (a, b) = (i.saturating_sub(1), (i + 1).min(n - 1));
+            let span = ((b - a) as f32 / sf).max(1e-3);
+            for k in 0..3 {
+                let slope = (self.ridges[b][k] - self.ridges[a][k]) / span;
+                // Outward normal (slope, -1) / len, against the moonlight.
+                let facing = (slope * MOON_DIR[0] - MOON_DIR[1]) / (1.0 + slope * slope).sqrt();
+                let t = ((facing - 0.87) / 0.13).clamp(0.0, 1.0);
+                self.ridges[i][3 + k] = RANGES[k].rim * t * t;
+            }
+        }
+
+        // Down each row: the sky gradient (nearly fixed to the screen) and
+        // each range's colour, fogged toward its foot.
+        let sky_dy = (1.0 - SKY_PARALLAX) * (centre[1] - hf * 0.5);
+        let haze = [0.21, 0.16, 0.29];
+        self.sky_rows.clear();
+        self.sky_row0 = ry0 * s;
+        for py in ry0 * s..ry1 * s {
+            let v = (py as f32 + 0.5) / sf - 0.5;
+            let t = ((v - sky_dy) / hf).clamp(0.0, 1.0);
+            let mut row = [lin(mix([0.03, 0.04, 0.095], [0.17, 0.10, 0.21], t.powf(1.4))); 4];
+            for (k, range) in RANGES.iter().enumerate() {
+                let top = range.base * hf + shift(range.parallax)[1] - range.height;
+                let fog = smoothstep(((v - top) / range.height).clamp(0.0, 1.0)) * range.fog;
+                row[k + 1] = lin(mix(range.colour, haze, fog));
+            }
+            self.sky_rows.push(row);
+        }
+
+        // Stars, fixed to the sky: one in every ~70 sky cells, at a random
+        // spot in it, fading out toward the horizon.
+        self.stars.clear();
+        let star_shift = [(1.0 - SKY_PARALLAX) * (centre[0] - wf * 0.5), sky_dy];
+        let (sx0, sx1) = ((vx0 - star_shift[0]).floor() as i64 - 1, (vx1 - star_shift[0]).ceil() as i64 + 1);
+        let (sy0, sy1) = ((vy0 - star_shift[1]).floor() as i64 - 1, ((vy1 - star_shift[1]).ceil() as i64 + 1).min((0.62 * hf) as i64));
+        for sy in sy0..sy1 {
+            let fade = ((0.62 * hf - sy as f32) / (0.2 * hf)).clamp(0.0, 1.0);
+            for sx in sx0..sx1 {
+                // (Negative coordinates wrap; they only seed the hash.)
+                let (hx, hy) = (sx as usize, sy as usize);
+                let r = hash01(hx, hy, 7);
+                if r < 0.985 {
+                    continue;
+                }
+                let g = (r - 0.985) / 0.015;
+                let twinkle = 0.65 + 0.35 * fsin(opts.time * (1.5 + 3.0 * g) + 400.0 * r);
+                let pos = [sx as f32 + hash01(hx, hy, 8) + star_shift[0], sy as f32 + hash01(hx, hy, 9) + star_shift[1]];
+                self.stars.push(Star { pos, bright: (0.04 + 0.4 * g * g) * twinkle * fade });
+            }
+        }
+
+        // The moon hangs high in the upper right of the view.
+        self.moon = [vx0 + 0.76 * vw, vy0 + 0.12 * vh, 0.022 * vw];
+    }
+
+    /// Open-sky backdrop at output pixel (px, py), in linear light: night
+    /// gradient, stars (`stars` are those near this row), the moon and its
+    /// halo, and three mountain ranges with anti-aliased silhouettes,
+    /// moonlit rims and valley fog.
+    fn backdrop(&self, px: usize, py: usize, s: usize, v: f32, stars: &[&Star]) -> Rgb {
+        // In linear light.
+        const MOON_COL: Rgb = [1.05, 1.0, 0.84];
+        const HALO_COL: Rgb = [0.5, 0.56, 0.8];
+        const RIM_COL: Rgb = [0.55, 0.65, 0.95];
+        let sf = s as f32;
+        let u = (px as f32 + 0.5) / sf - 0.5;
+        let rows = &self.sky_rows[py - self.sky_row0];
+        let mut c = rows[0];
+        for st in stars {
+            let (dx, dy) = ((u - st.pos[0]) * sf, (v - st.pos[1]) * sf);
+            let q = 1.0 - (dx * dx + dy * dy) * 0.25;
+            if q > 0.0 {
+                let b = st.bright * q * q * q;
                 c = add(c, [b, b, b * 1.1]);
+            }
+        }
+        let [mu, mv, mr] = self.moon;
+        let (du, dv) = (u - mu, v - mv);
+        let d2 = du * du + dv * dv;
+        let halo_r = mr * HALO_RADII;
+        if d2 < halo_r * halo_r {
+            // A wide faint glow and a tighter bright one.
+            let wide = 1.0 - d2 / (halo_r * halo_r);
+            let tight = (1.0 - d2 / (6.25 * mr * mr)).max(0.0);
+            c = add(c, scale(HALO_COL, 0.012 * wide * wide * wide + 0.05 * tight * tight * tight * tight));
+            let edge = mr + 1.0 / sf;
+            if d2 < edge * edge {
+                // Disc: darker toward the limb, with grey maria.
+                let dist = d2.sqrt();
+                let cover = ((mr - dist) * sf + 0.5).clamp(0.0, 1.0);
+                let rr = (dist / mr).min(1.0);
+                let limb = (1.0 - rr * rr).sqrt();
+                let maria = noise(du / mr * 2.2 + 11.3, dv / mr * 2.2 + 5.1, 98);
+                let b = (0.72 + 0.28 * limb) * (1.0 - 0.3 * smoothstep(((maria - 0.42) / 0.3).clamp(0.0, 1.0)));
+                c = mix(c, scale(MOON_COL, b), cover);
+            }
+        }
+        let r = &self.ridges[(px.max(self.ridge_px0) - self.ridge_px0).min(self.ridges.len() - 1)];
+        for k in 0..3 {
+            let below = v - r[k];
+            let cover = (below * sf + 0.5).clamp(0.0, 1.0);
+            if cover > 0.0 {
+                let mut col = rows[k + 1];
+                if r[3 + k] > 0.0 && below < RIM_REACH {
+                    let f = 1.0 - below.max(0.0) / RIM_REACH;
+                    col = add(col, scale(RIM_COL, r[3 + k] * f * f * f));
+                }
+                c = mix(c, col, cover);
             }
         }
         c
@@ -975,6 +1346,135 @@ impl Renderer {
             slope += dby[dy] * acc;
         }
         (sum, slope)
+    }
+
+    /// Builds the light map over the region plus `LIGHT_MARGIN`.
+    ///
+    /// Two kinds of light, both spread by max-propagation (two raster
+    /// sweeps, like a distance transform), so each cell gets the brightest
+    /// light that can reach it, dimmed per cell it passed through:
+    ///
+    /// - **Sky**: open cells under open sky are fully lit; light leaks
+    ///   from there into cave mouths and fades inside. It soaks slowly
+    ///   into solid ground so a cross-section stays readable.
+    /// - **Point light** from fire and anything hot, by blackbody colour.
+    ///   It crosses air, dims in steam and water, and stops at solids,
+    ///   lighting their surfaces.
+    ///
+    /// Two blur passes then round off the propagation's octagonal shapes.
+    fn light_pass(&mut self, grid: &Grid, rect: (usize, usize, usize, usize), time: f32) {
+        let (w, h) = (grid.width(), grid.height());
+        let (rx0, ry0, rx1, ry1) = rect;
+        let (x0, y0) = (rx0.saturating_sub(LIGHT_MARGIN), ry0.saturating_sub(LIGHT_MARGIN));
+        let (x1, y1) = ((rx1 + LIGHT_MARGIN).min(w), (ry1 + LIGHT_MARGIN).min(h));
+        self.light_rect = (x0, y0, x1, y1);
+        self.light_width = w;
+        self.light.resize(w * h, [1.0; 3]);
+        self.light_tmp.resize(w * h, [0.0; 4]);
+        self.light_blur.resize(w * h, [0.0; 3]);
+        let cells = grid.cells();
+        // How much light passing through each cell carries on: point
+        // light, sky light.
+        let carry = |i: usize| -> (f32, f32) {
+            match cells[i].material {
+                Material::Air | Material::Fire => (0.9, 0.93),
+                Material::Steam => (0.72, 0.85),
+                Material::Water => (0.8, 0.95),
+                Material::Earth | Material::Ice => (0.0, 0.96),
+            }
+        };
+        let flicker = 0.92 + 0.08 * fsin(time * 13.0) * fsin(time * 7.3 + 1.0);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                let c = &cells[i];
+                let mut src = match c.material {
+                    // Firelight on surfaces reads warmer than the flame's
+                    // own deep-red blackbody colour.
+                    Material::Fire => scale(lin([1.0, 0.62, 0.3]), 1.3 * flicker),
+                    _ if c.temperature > 750.0 => scale(lin(blackbody(c.temperature)), 0.6),
+                    _ => [0.0; 3],
+                };
+                if c.material == Material::Air {
+                    src = scale(src, 0.4); // hot gas glows faintly
+                }
+                let sky = if !c.props().is_solid && self.covered[i] == 0.0 { 1.0 } else { 0.0 };
+                self.light_tmp[i] = [src[0], src[1], src[2], sky];
+            }
+        }
+        let l = &mut self.light_tmp;
+        const DIAG: f32 = std::f32::consts::SQRT_2;
+        let relax = |l: &mut [[f32; 4]], i: usize, j: usize, diag: bool| {
+            let (mut cp, mut cs) = carry(j);
+            if diag {
+                cp = cp.powf(DIAG);
+                cs = cs.powf(DIAG);
+            }
+            let (a, b) = (l[j], &mut l[i]);
+            for k in 0..3 {
+                b[k] = b[k].max(a[k] * cp);
+            }
+            b[3] = b[3].max(a[3] * cs);
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                if x > x0 {
+                    relax(l, i, i - 1, false);
+                }
+                if y > y0 {
+                    relax(l, i, i - w, false);
+                    if x > x0 {
+                        relax(l, i, i - w - 1, true);
+                    }
+                    if x + 1 < x1 {
+                        relax(l, i, i - w + 1, true);
+                    }
+                }
+            }
+        }
+        for y in (y0..y1).rev() {
+            for x in (x0..x1).rev() {
+                let i = y * w + x;
+                if x + 1 < x1 {
+                    relax(l, i, i + 1, false);
+                }
+                if y + 1 < y1 {
+                    relax(l, i, i + w, false);
+                    if x + 1 < x1 {
+                        relax(l, i, i + w + 1, true);
+                    }
+                    if x > x0 {
+                        relax(l, i, i + w - 1, true);
+                    }
+                }
+            }
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                let t = self.light_tmp[i];
+                let floor = if cells[i].props().is_solid { SOLID_AMBIENT } else { CAVE_AMBIENT };
+                let sky = t[3].max(floor);
+                self.light[i] = [sky + LIGHT_GAIN * t[0], sky + LIGHT_GAIN * t[1], sky + LIGHT_GAIN * t[2]];
+            }
+        }
+        // Soften: two 3×3 box passes (edges clamp to the rect).
+        for _ in 0..2 {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (xa, xb) = (x.saturating_sub(1).max(x0), (x + 1).min(x1 - 1));
+                    let i = y * w;
+                    self.light_blur[i + x] = scale(add(add(self.light[i + xa], self.light[i + x]), self.light[i + xb]), 1.0 / 3.0);
+                }
+            }
+            for y in y0..y1 {
+                let (ya, yb) = (y.saturating_sub(1).max(y0), (y + 1).min(y1 - 1));
+                for x in x0..x1 {
+                    self.light[y * w + x] = scale(add(add(self.light_blur[ya * w + x], self.light_blur[y * w + x]), self.light_blur[yb * w + x]), 1.0 / 3.0);
+                }
+            }
+        }
     }
 
     /// Flags for each 4×4 block of cells the composer will blend, once per
@@ -1218,36 +1718,46 @@ impl Renderer {
         }
     }
 
-    /// World-space textures for one `TILE_CELLS`-square tile at `s` pixels
+    /// World-space textures for one `TILE_CELLS`-square tile at `s` texels
     /// per cell. Their features are sized in cells, so they look the same
     /// at every scale and stay put as the camera moves.
     fn build_textures(&mut self, s: usize) {
         let tile = TILE_CELLS * s;
         let p = TILE_CELLS as i64;
         let sf = s as f32;
-        let texel = |idx: usize| -> (f32, f32, f32) {
+        let texel = |idx: usize| -> ([f32; 5], f32, f32, f32) {
             let (tx, ty) = (idx % tile, idx / tile);
             let (u, v) = ((tx as f32 + 0.5) / sf - 0.5, (ty as f32 + 0.5) / sf - 0.5);
-            // Soil: fine grain, broad blotches, and scattered pebbles.
+            // Soil: fine grain and broad blotches, tinted by gently warped
+            // strata, with pebbles and the odd boulder.
             let grain = value_noise_wrap(u * 3.0, v * 3.0, p * 3, 11);
             let blotch = value_noise_wrap(u * 0.5, v * 0.5, p / 2, 12);
-            let soil = (0.86 + 0.2 * grain + 0.2 * (blotch - 0.5)) * pebbles(u, v, s);
+            let base = scale(strata(u, v), 0.86 + 0.2 * grain + 0.2 * (blotch - 0.5));
+            let pebble = stones(u, v, s, &PEBBLES);
+            let boulder = stones(u, v, s, &BOULDERS);
+            let shadow = pebble.shadow * boulder.shadow;
+            // Boulders sit over pebbles.
+            let cover = pebble.cover + boulder.cover * (1.0 - pebble.cover);
+            let shade = if cover > 0.0 { (pebble.shade * pebble.cover * (1.0 - boulder.cover) + boulder.shade * boulder.cover) / cover.max(1e-4) } else { 1.0 };
+            let grit = 0.92 + 0.16 * grain; // stones aren't perfectly smooth either
+            let soil = [base[0] * shadow, base[1] * shadow, base[2] * shadow, cover, shade * grit];
             let cave = 0.8 + 0.3 * value_noise_wrap(u * 0.6, v * 0.6, p * 3 / 5, 3) + 0.12 * value_noise_wrap(u * 2.0, v * 2.0, p * 2, 4);
             // Froth: bubbly, two octaves.
             let foam = 0.65 * value_noise_wrap(u * 2.0, v * 2.0, p * 2, 5) + 0.35 * value_noise_wrap(u * 5.0, v * 5.0, p * 5, 6);
-            (soil, cave, foam)
+            (soil, cave, foam, ice_texel(u, v, s))
         };
         let n = tile * tile;
         #[cfg(not(target_arch = "wasm32"))]
-        let all: Vec<(f32, f32, f32)> = {
+        let all: Vec<([f32; 5], f32, f32, f32)> = {
             use rayon::prelude::*;
             (0..n).into_par_iter().map(texel).collect()
         };
         #[cfg(target_arch = "wasm32")]
-        let all: Vec<(f32, f32, f32)> = (0..n).map(texel).collect();
+        let all: Vec<([f32; 5], f32, f32, f32)> = (0..n).map(texel).collect();
         self.soil_tex = all.iter().map(|t| t.0).collect();
         self.cave_tex = all.iter().map(|t| t.1).collect();
         self.foam_tex = all.iter().map(|t| t.2).collect();
+        self.ice_tex = all.iter().map(|t| t.3).collect();
     }
 
     /// What one cell paints over the backdrop, the light it emits in
@@ -1278,11 +1788,18 @@ impl Renderer {
                 let run = self.solid_run[i];
                 let depth = (self.open_dist[i] as f32 / 3.0 - 1.0).max(0.0);
                 let g = 0.9 + 0.15 * grain;
-                let mut col = scale([0.34, 0.24, 0.17], g * (1.0 - depth.min(30.0) * 0.016));
+                let mut col = scale([0.34, 0.24, 0.17], g * (1.0 - depth.min(30.0) * 0.008));
+                // Moss dies off where the ground has been scorched, and
+                // burnt ground near the surface is charred.
+                let burnt = self.scorch[i];
+                let alive = 1.0 - smoothstep(burnt);
                 if run == 0 && open_above {
-                    col = mix(col, [0.32, 0.46, 0.18], 0.8);
+                    col = mix(col, [0.32, 0.46, 0.18], 0.8 * alive);
                 } else if run == 1 {
-                    col = mix(col, [0.26, 0.34, 0.15], 0.35);
+                    col = mix(col, [0.26, 0.34, 0.15], 0.35 * alive);
+                }
+                if burnt > 0.0 && depth < 1.5 {
+                    col = mix(col, [0.09, 0.075, 0.065], 0.85 * smoothstep(burnt) * (1.0 - depth / 1.5));
                 }
                 over(col, 1.0)
             }
@@ -1330,15 +1847,13 @@ impl Renderer {
                 over([0.3, 0.07, 0.02], 0.3)
             }
             Material::Ice => {
-                let g = 0.9 + 0.15 * grain;
-                let mut col = scale([0.68, 0.85, 0.95], g);
+                // Slightly see-through; texture, frost and glints are added
+                // per pixel.
+                let mut col = scale([0.68, 0.85, 0.95], 0.95 + 0.08 * grain);
                 if open_above {
-                    col = mix(col, [0.92, 0.97, 1.0], 0.5);
+                    col = mix(col, [0.9, 0.96, 1.0], 0.35);
                 }
-                if grain > 0.93 {
-                    col = [0.95, 0.99, 1.0]; // glints
-                }
-                over(col, 1.0)
+                over(col, 0.85)
             }
         };
         (fg, emit, fx)
@@ -1351,7 +1866,8 @@ struct Edge {
     second: usize,
     /// Distance to the boundary in cells, positive on the winner's side.
     dist: f32,
-    /// Vertical component of the unit direction into the winner (+ is down).
+    /// Unit direction into the winner (x right, y down).
+    inward_x: f32,
     inward_y: f32,
 }
 
@@ -1427,26 +1943,56 @@ fn caustic(u: f32, v: f32, t: f32) -> f32 {
     c * c
 }
 
-/// Brightness multiplier for pebbles in soil at cell coordinates (u, v),
-/// rendered at `s` pixels per cell: round stones on a jittered lattice
+/// A kind of stone scattered through soil by [`stones`].
+struct StoneKind {
+    /// Lattice points per cell; `TILE_CELLS * freq` must be a multiple of 4.
+    freq: f32,
+    /// Share of lattice cells holding a stone.
+    chance: f32,
+    /// Radius range, in lattice units.
+    radius: (f32, f32),
+    /// Brightness of these stones relative to [`STONE`].
+    tone: f32,
+    salt: u32,
+}
+
+const PEBBLES: StoneKind = StoneKind { freq: 0.75, chance: 0.2, radius: (0.14, 0.3), tone: 0.9, salt: 41 };
+const BOULDERS: StoneKind = StoneKind { freq: 0.25, chance: 0.18, radius: (0.22, 0.36), tone: 0.85, salt: 51 };
+
+/// Stone colour in soil (sRGB), before shading.
+const STONE: Rgb = [0.4, 0.37, 0.34];
+
+/// Stones of one kind at a point: how much a stone covers it, the stone's
+/// brightness there, and the soil darkening from contact shadows.
+struct StoneSample {
+    cover: f32,
+    shade: f32,
+    shadow: f32,
+}
+
+/// Stones of `kind` in soil at cell coordinates (u, v), rendered at `s`
+/// pixels per cell: round, slightly flattened stones on a jittered lattice
 /// (tiling every `TILE_CELLS`), lit from above, with a contact shadow
-/// beneath. 1 where there's no stone.
-fn pebbles(u: f32, v: f32, s: usize) -> f32 {
-    const FREQ: f32 = 0.75; // lattice points per cell
-    let period = (TILE_CELLS as f32 * FREQ) as i64;
-    let (x, y) = (u * FREQ, v * FREQ);
+/// beneath.
+fn stones(u: f32, v: f32, s: usize, kind: &StoneKind) -> StoneSample {
+    let period = (TILE_CELLS as f32 * kind.freq) as i64;
+    let (x, y) = (u * kind.freq, v * kind.freq);
     let (ix, iy) = (x.floor() as i64, y.floor() as i64);
-    let px_per_unit = s as f32 / FREQ;
-    let mut out = 1.0f32;
+    let px_per_unit = s as f32 / kind.freq;
+    let salt = kind.salt;
+    let mut out = StoneSample { cover: 0.0, shade: 1.0, shadow: 1.0 };
     for dy in -1..=1 {
         for dx in -1..=1 {
             let (cx, cy) = (ix + dx, iy + dy);
             let (hx, hy) = (cx.rem_euclid(period) as usize, cy.rem_euclid(period) as usize);
-            if hash01(hx, hy, 41) > 0.45 {
+            // Stones cluster: the chance varies in broad patches.
+            // (Patches are 4 lattice cells; every kind's period divides by 4.)
+            let patch = value_noise_wrap(cx as f32 / 4.0, cy as f32 / 4.0, period / 4, salt + 5);
+            if hash01(hx, hy, salt) > kind.chance * (0.3 + 1.4 * patch) {
                 continue; // no stone in this lattice cell
             }
-            let r = 0.18 + 0.2 * hash01(hx, hy, 42);
-            let (ox, oy) = (cx as f32 + 0.2 + 0.6 * hash01(hx, hy, 43), cy as f32 + 0.2 + 0.6 * hash01(hx, hy, 44));
+            let r = kind.radius.0 + (kind.radius.1 - kind.radius.0) * hash01(hx, hy, salt + 1);
+            let (ox, oy) = (cx as f32 + 0.2 + 0.6 * hash01(hx, hy, salt + 2), cy as f32 + 0.2 + 0.6 * hash01(hx, hy, salt + 3));
             // Slightly flattened, like stones settled in the ground.
             let (ddx, ddy) = ((x - ox) / 1.15, (y - oy) / 0.85);
             let d = (ddx * ddx + ddy * ddy).sqrt();
@@ -1454,22 +2000,162 @@ fn pebbles(u: f32, v: f32, s: usize) -> f32 {
             // Contact shadow: a soft dark crescent just below the stone.
             let below = ((y - oy) / r).clamp(0.0, 1.0);
             let shadow = (1.0 - ((d - r) / (0.35 * r)).clamp(0.0, 1.0)) * below * (1.0 - cover);
-            out *= 1.0 - 0.3 * shadow;
-            if cover > 0.0 {
+            out.shadow *= 1.0 - 0.35 * shadow;
+            if cover > out.cover {
                 let up = -(ddy / r).clamp(-1.0, 1.0); // 1 at the top of the stone
-                let tone = 0.8 + 0.25 * hash01(hx, hy, 45);
-                let stone = tone * (0.85 + 0.4 * up.max(0.0) - 0.2 * (-up).max(0.0));
-                out = out * (1.0 - cover) + stone * cover;
+                let tone = kind.tone * (0.8 + 0.4 * hash01(hx, hy, salt + 4));
+                out.shade = tone * (0.75 + 0.55 * up.max(0.0) - 0.35 * (-up).max(0.0));
+                out.cover = cover;
             }
         }
     }
     out
 }
 
-/// Height (in cells from the top) of a mountain ridge at column `xf`.
-fn ridge(xf: f32, h: usize, base: f32, a: f32, f: f32, phase: f32) -> f32 {
-    let n = (xf * f + phase).sin() * 0.55 + (xf * f * 2.3 + phase * 1.7).sin() * 0.3 + (xf * f * 5.1 + phase * 0.4).sin() * 0.15;
-    (base - a * n) * h as f32
+/// Soil strata: gently warped horizontal bands of clay, loam and sand, as
+/// a colour multiplier. Tiles every `TILE_CELLS`.
+fn strata(u: f32, v: f32) -> Rgb {
+    use std::f32::consts::TAU;
+    let p = TILE_CELLS as i64;
+    let warp = 2.5 * value_noise_wrap(u / 8.0, v / 8.0, p / 8, 14) + 0.6 * value_noise_wrap(u / 2.0, v / 2.0, p / 2, 15);
+    let main = (TAU * 9.0 * v / TILE_CELLS as f32 + warp).sin();
+    let fine = (TAU * 23.0 * v / TILE_CELLS as f32 + warp * 1.3).sin();
+    let clay = [1.1, 0.96, 0.88];
+    let loam = [0.88, 0.88, 0.9];
+    let sand = [1.12, 1.07, 0.9];
+    let mut c = if main > 0.0 { mix([1.0; 3], clay, main * 0.9) } else { mix([1.0; 3], loam, -main * 0.9) };
+    if fine > 0.8 {
+        c = mix(c, sand, (fine - 0.8) * 3.0);
+    }
+    c
+}
+
+/// Ice brightness at cell coordinates (u, v), rendered at `s` pixels per
+/// cell: cloudy depth, and thin bright fracture lines along some edges of
+/// a Voronoi pattern. Tiles every `TILE_CELLS`.
+fn ice_texel(u: f32, v: f32, s: usize) -> f32 {
+    const FREQ: f32 = 0.5;
+    let p = TILE_CELLS as i64;
+    let cloud = 0.88 + 0.2 * value_noise_wrap(u * 0.8, v * 0.8, p * 4 / 5, 21) + 0.06 * value_noise_wrap(u * 4.0, v * 4.0, p * 4, 22);
+    let period = (TILE_CELLS as f32 * FREQ) as i64;
+    // Warped, so fractures wander instead of running straight.
+    let wu = value_noise_wrap(u * 1.5, v * 1.5, p * 3 / 2, 26) - 0.5;
+    let wv = value_noise_wrap(u * 1.5, v * 1.5, p * 3 / 2, 27) - 0.5;
+    let (x, y) = ((u + wu * 0.7) * FREQ, (v + wv * 0.7) * FREQ);
+    let (ix, iy) = (x.floor() as i64, y.floor() as i64);
+    let (mut f1, mut f2) = (f32::MAX, f32::MAX);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let (cx, cy) = (ix + dx, iy + dy);
+            let (hx, hy) = (cx.rem_euclid(period) as usize, cy.rem_euclid(period) as usize);
+            let (ox, oy) = (cx as f32 + hash01(hx, hy, 23), cy as f32 + hash01(hx, hy, 24));
+            let d = ((x - ox) * (x - ox) + (y - oy) * (y - oy)).sqrt();
+            if d < f1 {
+                f2 = f1;
+                f1 = d;
+            } else if d < f2 {
+                f2 = d;
+            }
+        }
+    }
+    // Distance to the nearest cell edge ≈ (f2 - f1) / 2, in lattice units.
+    let width = 0.6 * FREQ / s as f32 + 0.01;
+    let crack = (1.0 - ((f2 - f1) * 0.5 / width)).clamp(0.0, 1.0);
+    // Only some edges are fractured, fading in and out along their length.
+    let fractured = smoothstep(((value_noise_wrap(u * 0.5, v * 0.5, p / 2, 25) - 0.6) / 0.15).clamp(0.0, 1.0));
+    cloud * (1.0 + 0.4 * crack * fractured)
+}
+
+/// Grass blades growing from a surface `d` cells below the pixel at
+/// column `u`, lit by `illum`, drawn over `c`. Blades vary in height and lean, sway in
+/// the wind, and grow in patches. On ground scorched by `burnt` (0..1)
+/// they dry to straw and then char, shrivel, and die off blade by blade.
+#[allow(clippy::too_many_arguments)]
+fn grass(mut c: Rgb, u: f32, d: f32, time: f32, sf: f32, illum: Rgb, burnt: f32) -> Rgb {
+    const PER_CELL: f32 = 7.0;
+    let dry = smoothstep((burnt / 0.45).min(1.0));
+    let char = smoothstep(((burnt - 0.4) / 0.5).clamp(0.0, 1.0));
+    let dark = mix(mix(lin([0.15, 0.25, 0.08]), lin([0.3, 0.24, 0.1]), dry), lin([0.05, 0.04, 0.035]), char);
+    let tip = mix(mix(lin([0.46, 0.6, 0.22]), lin([0.62, 0.52, 0.28]), dry), lin([0.12, 0.1, 0.08]), char);
+    let patch = noise(u * 0.35, 3.7, 91);
+    let j0 = ffloor(u * PER_CELL) as i64;
+    for j in j0 - 1..=j0 + 1 {
+        let ju = j as usize;
+        let h = |salt| hash01(ju, 0, salt);
+        // Each blade survives up to its own burn level, so a scorch edge
+        // thins out rather than ending in a line.
+        if burnt > 0.25 + 0.7 * h(97) {
+            continue;
+        }
+        let height = (0.14 + 0.4 * h(92) * h(92)) * (0.4 + 0.9 * patch) * (1.0 - 0.6 * dry);
+        if d > height + 1.0 / sf {
+            continue;
+        }
+        let x = (j as f32 + 0.5 + (h(93) - 0.5) * 0.9) / PER_CELL;
+        let t = (d / height).clamp(0.0, 1.0);
+        let sway = fsin(time * 1.6 + x * 0.7 + h(94) * 2.0) * 0.05 + (h(95) - 0.5) * 0.12;
+        let centre = x + sway * t * t;
+        let half = 0.045 * (1.0 - t) + 0.3 / sf;
+        let cover = ((half - (u - centre).abs()) * sf + 0.5).clamp(0.0, 1.0) * ((height - d) * sf + 0.5).clamp(0.0, 1.0);
+        if cover > 0.0 {
+            c = mix(c, mul(scale(mix(dark, tip, t), 0.8 + 0.4 * h(96)), illum), cover);
+        }
+    }
+    c
+}
+
+/// Twinkling glints on ice at cell coordinates (u, v): sparse points that
+/// flare and fade.
+fn ice_glint(u: f32, v: f32, time: f32, sf: f32) -> f32 {
+    const PER_CELL: f32 = 1.5;
+    let (gx, gy) = (ffloor(u * PER_CELL), ffloor(v * PER_CELL));
+    let (hx, hy) = (gx as i64 as usize, gy as i64 as usize);
+    let h = hash01(hx, hy, 101);
+    if h < 0.9 {
+        return 0.0;
+    }
+    let (ox, oy) = ((gx + 0.2 + 0.6 * hash01(hx, hy, 102)) / PER_CELL, (gy + 0.2 + 0.6 * hash01(hx, hy, 103)) / PER_CELL);
+    let tw = fsin(time * 2.5 + h * 60.0).max(0.0);
+    let tw = tw * tw * tw * tw * tw * tw;
+    let (dx, dy) = ((u - ox) * sf, (v - oy) * sf); // in pixels
+    let d2 = dx * dx + dy * dy;
+    // A bright point with a short cross of rays.
+    let rays = (-(dx.abs() * 0.25 + dy * dy)).exp() + (-(dy.abs() * 0.25 + dx * dx)).exp();
+    tw * ((-d2 * 0.5).exp() + 0.25 * rays)
+}
+
+/// How high mountain range `k` (index into [`RANGES`]) rises at column
+/// `x` of its own layer, as a share of its height (about 0..1).
+fn range_profile(k: usize, x: f32) -> f32 {
+    let salt = 110 + 10 * k as u32;
+    // Ridged noise: creases where the noise crosses its midpoint become
+    // sharp little crests.
+    let ridged = |f: f32, salt: u32| 1.0 - (2.0 * noise(x * f, 2.5, salt) - 1.0).abs();
+    if k < 2 {
+        // Peaks on a jittered lattice, each a steep-sided triangle, so
+        // summits are sharp and valleys are Vs where flanks meet; crags
+        // roughen the flanks.
+        let spacing = if k == 0 { 38.0 } else { 21.0 };
+        let j0 = ffloor(x / spacing) as i64;
+        let mut top = 0.0f32;
+        for j in j0 - 2..=j0 + 2 {
+            let ju = j as usize;
+            let centre = (j as f32 + 0.2 + 0.6 * hash01(ju, k, salt)) * spacing;
+            let height = 0.45 + 0.55 * hash01(ju, k, salt + 1);
+            let steep = (0.8 + 0.7 * hash01(ju, k, salt + 2)) / (0.7 * spacing);
+            top = top.max(height - (x - centre).abs() * steep);
+        }
+        // Foothills fill the gaps between peaks.
+        let foothills = 0.1 + 0.15 * fbm(x * 3.0 / spacing, 6.5, salt + 5);
+        let crag = 8.0 / spacing;
+        top.max(foothills) + 0.14 * ridged(crag, salt + 3) + 0.06 * ridged(crag * 2.7, salt + 4)
+    } else {
+        // Rolling hills, with patches of pointed treetops.
+        let hills = fbm(x * 0.09, 0.5, salt);
+        let forest = smoothstep(((noise(x * 0.07, 7.5, salt + 5) - 0.4) / 0.25).clamp(0.0, 1.0));
+        let spike = |f: f32, salt: u32| ridged(f, salt).powf(1.5);
+        hills + forest * (0.06 + 0.1 * spike(1.3, salt + 6) + 0.05 * spike(3.1, salt + 7))
+    }
 }
 
 /// Uniform cubic B-spline weights for the four samples around `t` ∈ [0, 1).
@@ -1506,6 +2192,12 @@ fn value_noise_wrap(x: f32, y: f32, period: i64, salt: u32) -> f32 {
     let top = a + (b - a) * tx;
     let bottom = c + (d - c) * tx;
     top + (bottom - top) * ty
+}
+
+/// The texel (at `TEX_RES` per cell) whose centre is nearest output pixel
+/// `p` (at `s` per cell), along one axis.
+fn texel_of(p: usize, s: usize) -> usize {
+    ((2 * p + 1) * TEX_RES) / (2 * s)
 }
 
 /// Smooth value noise in [0, 1) on an unbounded integer lattice.
@@ -1675,6 +2367,15 @@ fn sub(a: Rgb, b: Rgb) -> Rgb {
 #[inline]
 fn scale(a: Rgb, s: f32) -> Rgb {
     [a[0] * s, a[1] * s, a[2] * s]
+}
+/// Relative luminance of a linear colour.
+#[inline]
+fn luma(c: Rgb) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+#[inline]
+fn mul(a: Rgb, b: Rgb) -> Rgb {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
 }
 #[inline]
 fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
