@@ -31,7 +31,9 @@
 //!    ground); ice with cloudy depth, wandering cracks, frosted edges and
 //!    glints; caustics, froth, a bright surface line glittering in the
 //!    moonlight and refraction on water; airborne drops as streaks; steam
-//!    as billows broken up by rising noise; flames as tongues of
+//!    as billows broken up by rising noise, thickened by any vapour puffs
+//!    the caller hands in ([`Renderer::set_puffs`], e.g. boil bursts, which
+//!    [`Vapour`] simulates); flames as tongues of
 //!    upward-scrolling turbulence, with embers; and shimmer behind hot air
 //!    and shock fronts.
 //! 6. **Backdrop**: a night sky with stars and a haloed moon, and three
@@ -73,6 +75,110 @@ pub struct RenderOptions {
 impl Default for RenderOptions {
     fn default() -> Self {
         Self { overlay: Overlay::None, bloom: 1.0, time: 0.0, scale: 1, region: None, view: None }
+    }
+}
+
+/// A parcel of vapour from outside the grid (a boil burst, say), handed to
+/// [`Renderer::set_puffs`]. It is added to the steam density field, so it
+/// billows, is lit and merges with other steam exactly like simulated steam.
+#[derive(Debug, Clone, Copy)]
+pub struct Puff {
+    /// Centre, in cells.
+    pub x: f32,
+    pub y: f32,
+    /// Radius, in cells.
+    pub radius: f32,
+    /// Steam density at the centre, 0..1 (a steam cell is about 0.6).
+    pub density: f32,
+}
+
+/// Smallest radius a puff is spread over: anything tighter would fall
+/// between cell centres. Smaller puffs keep their amount of vapour.
+const PUFF_MIN_RADIUS: f32 = 1.1;
+
+/// A parcel of vapour thrown off by boiling water, for callers that keep
+/// their own effects: it bursts out, is quickly slowed by the air, swells,
+/// thins and drifts upward. Hand each live one's [`Vapour::puff`] to
+/// [`Renderer::set_puffs`] every frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Vapour {
+    pub x: f32,
+    pub y: f32,
+    vx: f32,
+    vy: f32,
+    age: f32,
+    life: f32,
+}
+
+/// Rations boil vapour. Water that suddenly flashes to steam throws a burst
+/// of puffs; water that keeps boiling is already drawn as the grid's own
+/// steam, so it only adds a trickle rather than piling puffs into a solid
+/// mass at the source. A bucket of puffs that refills slowly.
+#[derive(Debug, Clone, Copy)]
+pub struct VapourBudget {
+    puffs: f32,
+}
+
+impl VapourBudget {
+    /// Most puffs one burst can throw.
+    const BURST: f32 = 24.0;
+    /// Refill per second: a sustained boil keeps about 30 puffs alive.
+    const REFILL: f32 = 18.0;
+
+    /// Call once per grid tick with how many cells boiled in it: how many
+    /// puffs each of them should throw, on average.
+    pub fn per_boil(&mut self, boils: usize) -> f32 {
+        let each = if boils == 0 { 0.0 } else { (self.puffs / boils as f32).min(2.0) };
+        self.puffs -= each * boils as f32;
+        each
+    }
+
+    /// Refills over `dt` seconds of the puffs' own time (the `dt` given to
+    /// [`Vapour::step`]), so a fast-forwarded grid, ticking many times a
+    /// frame, doesn't throw more vapour than the puffs can carry away.
+    pub fn refill(&mut self, dt: f32) {
+        self.puffs = (self.puffs + Self::REFILL * dt).min(Self::BURST);
+    }
+}
+
+impl Default for VapourBudget {
+    fn default() -> Self {
+        Self { puffs: Self::BURST }
+    }
+}
+
+impl Vapour {
+    /// A burst from (x, y) in cells, mostly upward. `rand` is three
+    /// independent numbers in 0..1.
+    pub fn burst(x: f32, y: f32, rand: [f32; 3]) -> Self {
+        // Angle from straight up, within about ±70°.
+        let a = (rand[0] - 0.5) * 2.4;
+        let speed = 0.05 + 0.12 * rand[1];
+        Self { x, y, vx: a.sin() * speed, vy: -a.cos() * speed, age: 0.0, life: 1.3 + 0.9 * rand[2] }
+    }
+
+    /// Advances `dt` seconds (at 60 ticks a second, like the grid).
+    pub fn step(&mut self, dt: f32) {
+        let k = dt * 60.0;
+        // Buoyancy against heavy drag: a steady rise of about 4 cells a second.
+        self.vy -= 0.005 * k;
+        let drag = 0.92f32.powf(k);
+        self.vx *= drag;
+        self.vy *= drag;
+        self.x += self.vx * k;
+        self.y += self.vy * k;
+        self.age += dt;
+    }
+
+    pub fn alive(&self) -> bool {
+        self.age < self.life
+    }
+
+    /// What to draw now: swells fast at first, thinning as it spreads.
+    pub fn puff(&self) -> Puff {
+        let t = (self.age / self.life).clamp(0.0, 1.0);
+        let swell = 1.0 - (1.0 - t) * (1.0 - t);
+        Puff { x: self.x, y: self.y, radius: 0.6 + 2.6 * swell, density: 0.3 * (1.0 - t).powf(1.5) }
     }
 }
 
@@ -297,6 +403,8 @@ pub struct Renderer {
     flame_f: Vec<f32>,
     haze_f: Vec<f32>,
     steam_tmp: Vec<f32>,
+    /// Vapour from [`Renderer::set_puffs`], drawn every frame until replaced.
+    puffs: Vec<Puff>,
     sparks: Vec<Spark>,
     /// How burnt each earth cell's surface is, 0..1: the most heat it has
     /// seen, remembered across frames so grass doesn't grow back on
@@ -357,6 +465,13 @@ impl Renderer {
         self.scorch.clear();
         self.prev_pressure.clear();
         self.flash.clear();
+    }
+
+    /// Sets the vapour puffs drawn with the steam from the next frame on
+    /// (replacing the previous set). Call every frame with the live puffs.
+    pub fn set_puffs(&mut self, puffs: impl IntoIterator<Item = Puff>) {
+        self.puffs.clear();
+        self.puffs.extend(puffs);
     }
 
     /// Cells covered by the last rendered image, as `(x0, y0, x1, y1)`.
@@ -528,6 +643,7 @@ impl Renderer {
         if s > 1 {
             self.extract_drops(grid, (sx0, sy0, sx1, sy1), s);
         }
+        self.add_puffs((sx0, sy0, sx1, sy1), w);
         self.soften_steam((sx0, sy0, sx1, sy1), w);
         self.spread_flames((sx0, sy0, sx1, sy1), w);
         self.mark_fx((sx0, sy0, sx1, sy1), w);
@@ -1549,6 +1665,56 @@ impl Renderer {
             sum += wy * acc;
         }
         sum
+    }
+
+    /// Adds the puffs to the steam field in open cells. Overlapping puffs
+    /// add up as optical depth, so a crowd of them thickens into one cloud
+    /// that never quite goes solid, rather than stacking up as discs.
+    fn add_puffs(&mut self, rect: (usize, usize, usize, usize), w: usize) {
+        if self.puffs.is_empty() {
+            return;
+        }
+        let (x0, y0, x1, y1) = rect;
+        for y in y0..y1 {
+            self.steam_tmp[y * w + x0..y * w + x1].fill(0.0);
+        }
+        let mut any = false;
+        for p in &self.puffs {
+            let r = p.radius.max(PUFF_MIN_RADIUS);
+            // Same amount of vapour however far it is spread.
+            let peak = p.density * (p.radius / r).powi(2);
+            if peak <= 1e-3 || !(p.x.is_finite() && p.y.is_finite()) {
+                continue;
+            }
+            let cx0 = ((p.x - r).floor().max(x0 as f32) as usize).min(x1);
+            let cx1 = ((p.x + r).ceil().max(0.0) as usize).clamp(x0, x1);
+            let cy0 = ((p.y - r).floor().max(y0 as f32) as usize).min(y1);
+            let cy1 = ((p.y + r).ceil().max(0.0) as usize).clamp(y0, y1);
+            for y in cy0..cy1 {
+                let dy = (y as f32 + 0.5 - p.y) / r;
+                for x in cx0..cx1 {
+                    let dx = (x as f32 + 0.5 - p.x) / r;
+                    let q = 1.0 - (dx * dx + dy * dy);
+                    if q > 0.0 {
+                        self.steam_tmp[y * w + x] += peak * q * q;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return;
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                let depth = self.steam_tmp[i];
+                if depth > 0.0 && self.class[i] == GAS {
+                    let s = &mut self.fx[i].steam;
+                    *s = 1.0 - (1.0 - *s) * (-1.5 * depth).exp();
+                }
+            }
+        }
     }
 
     /// Widens the steam field a little: a lone steam cell becomes a

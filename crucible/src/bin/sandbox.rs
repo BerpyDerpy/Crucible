@@ -4,7 +4,7 @@ use crucible::entity::{
 };
 use crucible::grid::Grid;
 use crucible::levels::Scene;
-use crucible::render::{Overlay, RenderOptions, Renderer};
+use crucible::render::{Overlay, RenderOptions, Renderer, Vapour, VapourBudget};
 use crucible::spells::{Spell, cast};
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, TextureHandle, Vec2 as EVec2};
@@ -260,17 +260,7 @@ struct Particle {
     size: f32,
     /// Fraction of world gravity this particle feels (negative floats up).
     gravity: f32,
-    /// Size multiplier reached by the end of its life (puffs swell).
-    grow: f32,
 }
-
-/// An expanding, fading circle marking where something flashed to steam.
-struct Ring {
-    pos: Vec2,
-    age: f32,
-}
-
-const RING_LIFE: f32 = 0.45;
 
 /// Maps between grid cells and screen pixels for the current frame.
 #[derive(Clone, Copy)]
@@ -320,7 +310,9 @@ struct SandboxApp {
     camera: Vec2,
     shake: f32,
     particles: Vec<Particle>,
-    rings: Vec<Ring>,
+    /// Boil vapour, drawn by the renderer as steam.
+    vapour: Vec<Vapour>,
+    vapour_budget: VapourBudget,
     rng: u64,
     show_ui: bool,
 
@@ -366,7 +358,8 @@ impl SandboxApp {
             camera: Vec2::ZERO,
             shake: 0.0,
             particles: Vec::new(),
-            rings: Vec::new(),
+            vapour: Vec::new(),
+            vapour_budget: VapourBudget::default(),
             rng: 0x2545_F491_4F6C_DD1D,
             show_ui: true,
             entities: Vec::new(),
@@ -403,7 +396,8 @@ impl SandboxApp {
         self.level_started_at = now;
         self.entities.clear();
         self.particles.clear();
-        self.rings.clear();
+        self.vapour.clear();
+        self.vapour_budget = VapourBudget::default();
         self.tick_count = 0;
         self.selected = None;
         self.respawn();
@@ -513,6 +507,8 @@ impl SandboxApp {
         let events: Vec<_> = self.grid.phase_events().to_vec();
         let pc = self.player_center();
         let mut near_boils = 0;
+        let boils = events.iter().filter(|e| (e.from, e.to) == (Material::Water, Material::Steam)).count();
+        let per_boil = self.vapour_budget.per_boil(boils);
         for e in events.iter().take(200) {
             let p = Vec2::new(e.x as f32 + 0.5, e.y as f32 + 0.5);
             match (e.from, e.to) {
@@ -520,16 +516,11 @@ impl SandboxApp {
                     if p.sub(pc).length() < 10.0 {
                         near_boils += 1;
                     }
-                    // One ring per cluster of boiling cells.
-                    if !self.rings.iter().any(|r| r.age < 0.15 && r.pos.sub(p).length() < 5.0) {
-                        self.rings.push(Ring { pos: p, age: 0.0 });
-                    }
-                    for _ in 0..4 {
-                        let a = self.rand() * std::f32::consts::TAU;
-                        let v = Vec2::new(a.cos(), a.sin() - 0.6).scale(0.25 + self.rand() * 0.35);
-                        self.spawn_particle(p, v, 1.1, Color32::from_rgb(235, 240, 250), 0.6, -0.04);
-                        if let Some(last) = self.particles.last_mut() {
-                            last.grow = 3.5;
+                    let count = (per_boil + self.rand()) as usize;
+                    for _ in 0..count {
+                        if self.vapour.len() < 3000 {
+                            let r = [self.rand(), self.rand(), self.rand()];
+                            self.vapour.push(Vapour::burst(p.x, p.y, r));
                         }
                     }
                 }
@@ -552,7 +543,7 @@ impl SandboxApp {
             return;
         }
         let life = life * (0.7 + 0.6 * self.rand());
-        self.particles.push(Particle { pos, vel, life, max_life: life, color, size, gravity, grow: 1.0 });
+        self.particles.push(Particle { pos, vel, life, max_life: life, color, size, gravity });
     }
 
     fn update_particles(&mut self, dt: f32) {
@@ -564,10 +555,14 @@ impl SandboxApp {
             p.life -= dt;
         }
         self.particles.retain(|p| p.life > 0.0);
-        for r in self.rings.iter_mut() {
-            r.age += dt;
+    }
+
+    fn update_vapour(&mut self, dt: f32) {
+        for v in self.vapour.iter_mut() {
+            v.step(dt);
         }
-        self.rings.retain(|r| r.age < RING_LIFE);
+        self.vapour.retain(Vapour::alive);
+        self.vapour_budget.refill(dt);
     }
 
     fn read_keyboard(&mut self, ctx: &egui::Context) {
@@ -821,6 +816,8 @@ impl SandboxApp {
                     region: Some(region),
                     view: Some((c0.x, c0.y, c1.x, c1.y)),
                 };
+                self.update_vapour(dt);
+                self.renderer.set_puffs(self.vapour.iter().map(Vapour::puff));
                 let t0 = now_ms();
                 self.renderer.render(&self.grid, &opts);
                 self.scale.record((now_ms() - t0) as f32);
@@ -883,15 +880,9 @@ impl SandboxApp {
                 self.update_particles(dt);
                 for p in &self.particles {
                     let a = (p.life / p.max_life).clamp(0.0, 1.0);
-                    let col = p.color.gamma_multiply(a * if p.grow > 1.0 { 0.55 } else { 1.0 });
-                    let size = p.size * (1.0 + (p.grow - 1.0) * (1.0 - a)) * (0.6 + 0.4 * a.max(0.5));
+                    let col = p.color.gamma_multiply(a);
+                    let size = p.size * (0.6 + 0.4 * a.max(0.5));
                     painter.circle_filled(view.to_screen(p.pos), size * view.px, col);
-                }
-                for r in &self.rings {
-                    let t = r.age / RING_LIFE;
-                    let radius = (2.0 + t * 12.0) * view.px;
-                    let col = Color32::from_rgb(200, 225, 255).gamma_multiply((1.0 - t).powi(2) * 0.8);
-                    painter.circle_stroke(view.to_screen(r.pos), radius, Stroke::new(view.px * 0.5 * (1.0 - t) + 1.0, col));
                 }
 
                 // Input: inspect, paint, spawn.
