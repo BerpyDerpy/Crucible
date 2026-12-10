@@ -57,6 +57,83 @@ fn main() {
     });
 }
 
+/// Picks the world texture's resolution (pixels per cell side) from how long
+/// rendering takes. The renderer rounds material boundaries at this
+/// resolution, so higher looks smoother; fast machines get 4×, while slow
+/// ones and the single-threaded web build step down to stay smooth.
+struct ScaleGovernor {
+    scale: usize,
+    /// Highest scale allowed: lowered when stepping up overshot the budget,
+    /// so it doesn't flip back and forth. Reset on scene change.
+    ceiling: usize,
+    avg_ms: f32,
+    frames: u32,
+    view_cells: usize,
+}
+
+impl ScaleGovernor {
+    const MIN: usize = 2;
+    const MAX: usize = 4;
+    /// Render time per frame to stay under.
+    const BUDGET_MS: f32 = 8.0;
+    /// Rough share of render time that doesn't grow with resolution
+    /// (per-cell shading, bloom).
+    const FIXED_SHARE: f32 = 0.4;
+
+    fn new() -> Self {
+        Self { scale: 3, ceiling: Self::MAX, avg_ms: 0.0, frames: 0, view_cells: 0 }
+    }
+
+    /// Lets it try higher scales again: on a new scene, or when the view's
+    /// size changes a lot (Edit mode shows the whole world, Play a part).
+    fn reset_ceiling(&mut self) {
+        self.ceiling = Self::MAX;
+    }
+
+    fn view_changed(&mut self, cells: usize) {
+        let last = self.view_cells.max(1) as f32;
+        if (cells as f32 / last - 1.0).abs() > 0.25 {
+            self.reset_ceiling();
+        }
+        self.view_cells = cells;
+    }
+
+    fn record(&mut self, ms: f32) {
+        self.avg_ms = if self.frames == 0 { ms } else { 0.9 * self.avg_ms + 0.1 * ms };
+        self.frames += 1;
+        if self.frames < 30 {
+            return; // let the average settle after a change
+        }
+        let ratio = |to: usize| (to * to) as f32 / (self.scale * self.scale) as f32;
+        let predicted_up = self.avg_ms * (Self::FIXED_SHARE + (1.0 - Self::FIXED_SHARE) * ratio(self.scale + 1));
+        if self.avg_ms > Self::BUDGET_MS && self.scale > Self::MIN {
+            self.ceiling = self.scale - 1;
+            self.change(self.scale - 1);
+        } else if self.scale < self.ceiling && predicted_up < Self::BUDGET_MS {
+            self.change(self.scale + 1);
+        }
+    }
+
+    fn change(&mut self, to: usize) {
+        self.scale = to;
+        self.frames = 0;
+    }
+}
+
+/// Milliseconds on a monotonic clock (`std::time::Instant` isn't available
+/// in the browser).
+fn now_ms() -> f64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
+    }
+}
+
 /// Always dark, regardless of the OS / browser light-mode preference:
 /// `set_visuals` alone only styles whichever theme egui currently follows.
 fn apply_theme(ctx: &egui::Context) {
@@ -216,6 +293,7 @@ struct SandboxApp {
     casting: Option<(f32, f32)>,
 
     renderer: Renderer,
+    scale: ScaleGovernor,
     texture: Option<TextureHandle>,
     overlay: Overlay,
     bloom: f32,
@@ -258,6 +336,7 @@ impl SandboxApp {
             cast_radii: Spell::ALL.map(|s| s.default_radius()),
             casting: None,
             renderer: Renderer::new(),
+            scale: ScaleGovernor::new(),
             texture: None,
             overlay: Overlay::None,
             bloom: 1.0,
@@ -284,6 +363,7 @@ impl SandboxApp {
     }
 
     fn load_scene(&mut self, scene: Scene, now: f64) {
+        self.scale.reset_ceiling();
         let level = scene.build();
         let cfg = self.grid.config;
         let keep_cfg = self.grid.width() > 1;
@@ -595,7 +675,13 @@ impl SandboxApp {
                 }
             });
             ui.add(egui::Slider::new(&mut self.ticks_per_frame, 1..=8).text("ticks/frame"));
-            ui.label(egui::RichText::new(format!("tick {}", self.tick_count)).weak());
+            ui.label(
+                egui::RichText::new(format!(
+                    "tick {}   ·   render {}× {:.1} ms",
+                    self.tick_count, self.scale.scale, self.scale.avg_ms
+                ))
+                .weak(),
+            );
             ui.separator();
 
             ui.label(egui::RichText::new("View").strong());
@@ -691,26 +777,45 @@ impl SandboxApp {
                 let response = ui.allocate_rect(avail, Sense::click_and_drag());
                 let painter = ui.painter_at(avail);
 
-                // World texture.
-                let opts = RenderOptions { overlay: self.overlay, bloom: self.bloom, time: time as f32 };
-                let pixels = self.renderer.render(&self.grid, &opts);
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [self.grid.width(), self.grid.height()],
-                    pixels.as_flattened(),
+                // World texture: only the cells on screen (plus one for the
+                // texture filter at the edges).
+                let (c0, c1) = (view.to_cell(avail.min), view.to_cell(avail.max));
+                let region = (
+                    (c0.x.floor() as i64 - 1).max(0) as usize,
+                    (c0.y.floor() as i64 - 1).max(0) as usize,
+                    (c1.x.ceil() as i64 + 1).max(1) as usize,
+                    (c1.y.ceil() as i64 + 1).max(1) as usize,
                 );
+                self.scale.view_changed((region.2 - region.0) * (region.3 - region.1));
+                let opts = RenderOptions {
+                    overlay: self.overlay,
+                    bloom: self.bloom,
+                    time: time as f32,
+                    scale: self.scale.scale,
+                    region: Some(region),
+                };
+                let t0 = now_ms();
+                self.renderer.render(&self.grid, &opts);
+                self.scale.record((now_ms() - t0) as f32);
+                let (iw, ih) = self.renderer.size();
+                let image = egui::ColorImage::from_rgba_unmultiplied([iw, ih], self.renderer.pixels.as_flattened());
                 let tex = match &mut self.texture {
                     Some(t) => {
-                        t.set(image, egui::TextureOptions::NEAREST);
+                        t.set(image, egui::TextureOptions::LINEAR);
                         t.id()
                     }
                     None => {
-                        let t = ctx.load_texture("world", image, egui::TextureOptions::NEAREST);
+                        let t = ctx.load_texture("world", image, egui::TextureOptions::LINEAR);
                         let id = t.id();
                         self.texture = Some(t);
                         id
                     }
                 };
-                let world_rect = Rect::from_min_max(view.to_screen(Vec2::ZERO), view.to_screen(Vec2::new(gw, gh)));
+                let (x0, y0, x1, y1) = self.renderer.region();
+                let world_rect = Rect::from_min_max(
+                    view.to_screen(Vec2::new(x0 as f32, y0 as f32)),
+                    view.to_screen(Vec2::new(x1 as f32, y1 as f32)),
+                );
                 painter.image(tex, world_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 
                 if self.show_velocity {

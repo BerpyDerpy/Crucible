@@ -10,13 +10,17 @@ fn main() {
         let n = 300;
         g.run(n);
         let per = t.elapsed().as_secs_f64() / n as f64;
-        let mut r = crucible::render::Renderer::new();
-        let opts = crucible::render::RenderOptions::default();
-        let t = std::time::Instant::now();
-        for _ in 0..100 {
-            r.render(&g, &opts);
+        let mut line = format!("{w}x{h}: {:.2} ms/tick ({:.0} ticks/s), render", per * 1e3, 1.0 / per);
+        for scale in [1, 3, 4] {
+            let mut r = crucible::render::Renderer::new();
+            let opts = crucible::render::RenderOptions { scale, ..Default::default() };
+            let t = std::time::Instant::now();
+            for _ in 0..50 {
+                r.render(&g, &opts);
+            }
+            let rper = t.elapsed().as_secs_f64() / 50.0;
+            line += &format!(" {scale}x {:.2} ms", rper * 1e3);
         }
-        let rper = t.elapsed().as_secs_f64() / 100.0;
-        println!("{w}x{h}: {:.2} ms/tick ({:.0} ticks/s), render {:.2} ms/frame", per * 1e3, 1.0 / per, rper * 1e3);
+        println!("{line}");
     }
 }

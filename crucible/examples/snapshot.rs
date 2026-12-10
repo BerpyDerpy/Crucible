@@ -1,5 +1,8 @@
 //! Renders scenes headlessly to PPM images, for checking the look without a
-//! window. Usage: cargo run --release --example snapshot -- <out_dir>
+//! window. Usage: cargo run --release --example snapshot -- <out_dir> [render_scale]
+//!
+//! Output is always 4 px per cell; `render_scale` (default 4) is the
+//! renderer's own resolution, so 1 shows the raw grid for comparison.
 
 use crucible::levels::Scene;
 use crucible::render::{RenderOptions, Renderer};
@@ -8,21 +11,26 @@ use std::io::Write;
 
 const SCALE: usize = 4;
 
+fn render_scale() -> usize {
+    std::env::args().nth(2).and_then(|a| a.parse().ok()).unwrap_or(4)
+}
+
 /// Renders every tick (the renderer tracks pressure between frames to draw
 /// shock flashes) and writes the frame to `path` if one is given.
 fn frame(r: &mut Renderer, grid: &Grid, time: f32) -> Vec<[u8; 4]> {
-    r.render(grid, &RenderOptions { time, ..Default::default() }).to_vec()
+    r.render(grid, &RenderOptions { time, scale: render_scale(), ..Default::default() }).to_vec()
 }
 
 fn save(px: &[[u8; 4]], grid: &Grid, player: Option<&Entity>, crop: Option<(usize, usize, usize, usize)>, path: &str) {
     let (gw, gh) = (grid.width(), grid.height());
+    let rs = render_scale();
     let (cx, cy, cw, ch) = crop.unwrap_or((0, 0, gw, gh));
     let (w, h) = (cw * SCALE, ch * SCALE);
     let mut out = vec![0u8; w * h * 3];
     for y in 0..h {
         for x in 0..w {
-            let (gx, gy) = (cx + x / SCALE, cy + y / SCALE);
-            let mut c = if gx < gw && gy < gh { px[gy * gw + gx] } else { [0, 0, 0, 255] };
+            let (ix, iy) = ((cx * SCALE + x) * rs / SCALE, (cy * SCALE + y) * rs / SCALE);
+            let mut c = if ix < gw * rs && iy < gh * rs { px[iy * gw * rs + ix] } else { [0, 0, 0, 255] };
             if let Some(p) = player {
                 let (fx, fy) = ((cx as f32) + x as f32 / SCALE as f32, (cy as f32) + y as f32 / SCALE as f32);
                 if fx >= p.position.x && fx < p.max().x && fy >= p.position.y && fy < p.max().y {
