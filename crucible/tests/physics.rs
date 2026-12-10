@@ -181,17 +181,17 @@ fn boiling_and_condensing_round_trips_mass() {
 }
 
 #[test]
-fn frost_freezes_water_into_ice() {
+fn cool_freezes_water_into_ice() {
     let mut g = sealed_box(12, 8);
     let floor = g.height() - 2;
     for x in 3..9 {
         g.set(x, floor, Cell::new(Material::Water));
     }
     for _ in 0..60 {
-        cast(&mut g, Spell::Frost, 6.0, floor as f32 + 0.5, 3.0);
+        cast(&mut g, Spell::Cool, 6.0, floor as f32 + 0.5, 3.0);
         g.tick();
     }
-    assert!(count(&g, Material::Ice) >= 4, "frost should freeze the puddle, got {} ice", count(&g, Material::Ice));
+    assert!(count(&g, Material::Ice) >= 4, "cool should freeze the puddle, got {} ice", count(&g, Material::Ice));
 }
 
 #[test]

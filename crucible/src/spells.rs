@@ -13,7 +13,7 @@ pub enum Spell {
     /// Pour heat into everything in range.
     Heat,
     /// Draw heat out of everything in range.
-    Frost,
+    Cool,
     /// Raise earth in open air.
     Stone,
     /// Kindle a persistent fire source in open air.
@@ -21,7 +21,7 @@ pub enum Spell {
 }
 
 impl Spell {
-    pub const ALL: [Spell; 5] = [Spell::Water, Spell::Heat, Spell::Frost, Spell::Stone, Spell::Fire];
+    pub const ALL: [Spell; 5] = [Spell::Water, Spell::Heat, Spell::Cool, Spell::Stone, Spell::Fire];
 
     /// A sensible default cast radius. Heat is deliberately wide: boiling
     /// a whole puddle at once gives one consistent blast, while heating a
@@ -31,7 +31,7 @@ impl Spell {
         match self {
             Spell::Water => 2.5,
             Spell::Heat => 4.0,
-            Spell::Frost => 3.5,
+            Spell::Cool => 3.5,
             Spell::Stone => 2.0,
             Spell::Fire => 1.5,
         }
@@ -41,20 +41,20 @@ impl Spell {
         match self {
             Spell::Water => "Water",
             Spell::Heat => "Heat",
-            Spell::Frost => "Frost",
+            Spell::Cool => "Cool",
             Spell::Stone => "Stone",
             Spell::Fire => "Fire",
         }
     }
 }
 
-/// Kelvin added (or removed) per tick at the centre of a Heat/Frost cast.
+/// Kelvin added (or removed) per tick at the centre of a Heat/Cool cast.
 /// Falls off linearly to zero at the edge of the radius.
 pub const HEAT_PER_TICK: f32 = 30.0;
-pub const FROST_PER_TICK: f32 = 30.0;
-/// Frost can't push anything below this.
-pub const FROST_FLOOR: f32 = 120.0;
-/// Heat and Frost act on gases at this fraction of full strength: none.
+pub const COOL_PER_TICK: f32 = 30.0;
+/// Cool can't push anything below this.
+pub const COOL_FLOOR: f32 = 120.0;
+/// Heat and Cool act on gases at this fraction of full strength: none.
 /// Radiant energy passes through thin gas and is absorbed by the water,
 /// stone or ice behind it; the air only warms by conduction from those.
 /// Gameplay-wise this keeps "Heat" from being a jump button on its own:
@@ -82,15 +82,15 @@ pub fn cast(grid: &mut Grid, spell: Spell, cx: f32, cy: f32, radius: f32) {
                 Spell::Water => conjure(grid, ux, uy, Material::Water, None),
                 Spell::Stone => conjure(grid, ux, uy, Material::Earth, None),
                 Spell::Fire => conjure(grid, ux, uy, Material::Fire, Some(1400.0)),
-                Spell::Heat | Spell::Frost => {}
+                Spell::Heat | Spell::Cool => {}
             }
             let cell = grid.get_mut(ux, uy);
             let absorb = if cell.material.is_gas() { GAS_ABSORPTION } else { 1.0 };
             match spell {
                 Spell::Heat => cell.temperature += HEAT_PER_TICK * falloff * absorb,
-                Spell::Frost => {
+                Spell::Cool => {
                     cell.temperature =
-                        (cell.temperature - FROST_PER_TICK * falloff * absorb).max(FROST_FLOOR.min(cell.temperature));
+                        (cell.temperature - COOL_PER_TICK * falloff * absorb).max(COOL_FLOOR.min(cell.temperature));
                 }
                 _ => {}
             }

@@ -87,7 +87,7 @@ fn blank(w: usize, h: usize) -> Grid {
 /// 2. a ledge 16 cells up — a normal jump clears ~6, so boil water at your
 ///    feet and ride the blast,
 /// 3. an ice wall — melt it with Heat, or jump it,
-/// 4. a chasm over a deep pool — bridge it with Water + Frost or Stone, or
+/// 4. a chasm over a deep pool — bridge it with Water + Cool or Stone, or
 ///    fall in and boil your way out,
 /// 5. the flag.
 pub fn steam_trial() -> Level {

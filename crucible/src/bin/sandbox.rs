@@ -245,7 +245,7 @@ fn spell_color(s: Spell) -> Color32 {
     match s {
         Spell::Water => Color32::from_rgb(80, 150, 255),
         Spell::Heat => Color32::from_rgb(255, 140, 40),
-        Spell::Frost => Color32::from_rgb(170, 230, 255),
+        Spell::Cool => Color32::from_rgb(170, 230, 255),
         Spell::Stone => Color32::from_rgb(190, 145, 100),
         Spell::Fire => Color32::from_rgb(255, 80, 40),
     }
@@ -951,7 +951,7 @@ impl SandboxApp {
             let p = Vec2::new(cx + a.cos() * d, cy + a.sin() * d);
             let (v, g) = match self.spell {
                 Spell::Heat | Spell::Fire => (Vec2::new((self.rand() - 0.5) * 0.1, -0.15 - self.rand() * 0.2), -0.1),
-                Spell::Frost => (Vec2::new((self.rand() - 0.5) * 0.1, 0.05), 0.05),
+                Spell::Cool => (Vec2::new((self.rand() - 0.5) * 0.1, 0.05), 0.05),
                 Spell::Water => (Vec2::new((self.rand() - 0.5) * 0.2, 0.1), 0.5),
                 Spell::Stone => (Vec2::new((self.rand() - 0.5) * 0.3, -0.1), 0.8),
             };
